@@ -5,7 +5,7 @@ documentation = "https://docs.rs/laravel-rust-mcp-oauth"
 readme = "README.md"
 keywords = ["laravel", "mcp-oauth"]
 categories = ["web-programming"]
-include = ["src/**", "database/migrations/**", "examples/**", "README.md", "LICENSE", "Cargo.toml", "build.rs"]
+include = ["src/**", "database/migrations/**", "resources/views/**", "examples/**", "README.md", "LICENSE", "Cargo.toml", "build.rs"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -22,7 +22,7 @@ all-features = true
 dev-protocol = ["dep:unicode-normalization"]
 dev-fetch = []
 dev-foundation = ["dep:laravel-rust"]
-dev-http = ["dev-protocol", "dev-fetch", "dev-foundation"]
+dev-http = ["dev-protocol", "dev-fetch", "dev-foundation", "laravel-rust/minijinja", "serde_json/preserve_order"]
 dev-guard = ["dev-protocol", "dev-foundation"]
 # The database the tables live in. Applications usually enable the driver through their own
 # `laravel-rust` dependency; these exist for standalone builds such as docs.rs

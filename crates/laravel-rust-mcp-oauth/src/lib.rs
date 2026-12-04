@@ -40,6 +40,21 @@ pub mod guard;
 #[cfg(feature = "dev-guard")]
 pub mod testing;
 
+#[cfg(feature = "dev-foundation")]
+pub use config::McpOAuthConfig;
+#[cfg(feature = "dev-foundation")]
+pub use events::{GrantCreated, GrantRevoked, RefreshTokenReplayed};
+#[cfg(feature = "dev-guard")]
+pub use facade::{Connection, McpOAuth};
+#[cfg(feature = "dev-guard")]
+pub use guard::{McpAuthenticate, McpGrant, McpTokens, McpUser};
+#[cfg(feature = "dev-http")]
+pub use http::{AppDisplay, AppVerdict, ApprovalView, ScopeLine, UserDisplay};
+#[cfg(feature = "dev-protocol")]
+pub use protocol::known_clients::KnownClient;
+#[cfg(feature = "dev-foundation")]
+pub use provider::McpOAuthServiceProvider;
+
 /// The version of this crate.
 ///
 /// ```

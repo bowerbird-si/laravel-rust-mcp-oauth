@@ -52,6 +52,9 @@ McpOAuthServiceProvider::<model::Users<User>>::new()
     .on_grant(|grant: &McpGrant| async move { Ok(()) })                            // after an approval
     .known_client(KnownClient::cimd("https://example.com/oauth/client.json", "Example")
         .redirect("https://example.com/callback"))
+    .user_display(|user: &User| UserDisplay::new(&user.name, &user.email)) // the framework's Authenticatable has only an ID
+    .scope_label("mcp", "Read your projects")  // the approval page's wording per scope
+    .protect_name("Example Corp")              // more names an unreviewed app may not imitate
 ```
 
 ### Protect the MCP route
@@ -123,6 +126,8 @@ async fn can_write(grant: McpGrant) -> laravel::Result<bool> {
 
 - `McpGrant` is an extractor that reads the grant `McpAuthenticate` stored. On a route without
   `McpAuthenticate` it fails with a 500 and a message naming the middleware.
+- The user row comes from the application's user provider. An application with read replicas should
+  read suspension state in `can_use` from the writer, so a suspension takes effect at once.
 - `McpUser<U>` is the user `McpAuthenticate` already checked, taken from the request extensions. It does
   no second read.
 - `when` only hides a tool: a client that calls a hidden tool gets JSON-RPC `-32602`, not an HTTP 403.
@@ -292,7 +297,8 @@ pub struct ApprovalView {
   (laravel/rust-framework#696), the register link stores the intended URL too.
 - Approvals are limited per account.
 
-The crate ships the view and a problem page in MiniJinja. Applications override them in
+Without `user_display`, the page says "Your account". The crate ships the view and a problem page in
+MiniJinja, so it enables the framework's `minijinja` feature (on by default in the framework). Applications override them in
 `resources/views/vendor/mcp-oauth/`, in any engine registered with the framework's views.
 
 ### Token
@@ -366,6 +372,11 @@ version.
 - Codes, refresh tokens and pending approvals are claimed with a conditional `UPDATE … WHERE` whose
   affected-row count decides, in the same transaction as what they produce. This works on PostgreSQL,
   MySQL and SQLite.
+- An application has exactly one protected resource, the configured one. RFC 8707 is checked at the
+  authorization and token endpoints, and every token is bound to that resource. Changing `resource_path`
+  keeps existing tokens valid; revoke them with `revoke_all` if that isn't wanted.
+- The connections list marks an app verified from the client record alone: a known CIMD URL, or a DCR
+  client whose registered redirect URIs all belong to one known client.
 - Events (`GrantCreated`, `GrantRevoked`, `RefreshTokenReplayed`) are dispatched after the transaction
   commits. A rolled-back transaction emits none.
 - Because the hashes, prefixes and table names are configurable, an application can share the tables with

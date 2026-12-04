@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Approve connection</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { font: 1rem/1.55 system-ui, sans-serif; margin: 0; }
+    main { max-width: 34rem; margin: 3rem auto; padding: 1.25rem; overflow-wrap: anywhere; }
+    h1 { line-height: 1.2; }
+    aside { border: 1px solid currentColor; padding: .8rem 1rem; margin-block: 1rem; border-radius: .35rem; }
+    button { font: inherit; padding: .45rem .8rem; cursor: pointer; }
+    form { display: flex; flex-wrap: wrap; gap: .75rem; }
+    :focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Connect to {{ app.name }}</h1>
+    {% if app.verdict == "Verified" %}
+    <p>Verified application · {{ app.host }}</p>
+    {% elif app.verdict == "Lookalike" %}
+    <aside><strong>Cancel this request.</strong> The application claims a protected name without verified evidence. Its host is {{ app.host }}.</aside>
+    {% else %}
+    <aside><strong>Unreviewed application.</strong> Continue only if you trust {{ app.host }}.</aside>
+    {% endif %}
+    {% if app.local %}
+    <aside>This connection returns to a program on this computer. Continue only if you started the request in that program.</aside>
+    {% endif %}
+    <h2>Requested permissions</h2>
+    <ul>
+      {% for line in scopes %}<li>{{ line.label }}</li>{% endfor %}
+    </ul>
+    {% if user %}
+    <p>Signed in as <strong>{{ user.name }}</strong>{% if user.email %} ({{ user.email }}){% endif %}.</p>
+    {% if not available %}<p>This account cannot approve the connection.</p>{% endif %}
+    <form method="post" action="{{ decide_url }}">
+      <input type="hidden" name="_token" value="{{ csrf_token }}">
+      {% if available %}<button type="submit" name="decision" value="approve">Approve</button>{% endif %}
+      <button type="submit" name="decision" value="deny">Cancel</button>
+      <button type="submit" name="decision" value="switch">Switch account</button>
+    </form>
+    {% else %}
+    <p><a href="{{ sign_in_url }}">Log in</a>{% if register_url %} · <a href="{{ register_url }}">Create an account</a>{% endif %}</p>
+    {% endif %}
+  </main>
+</body>
+</html>

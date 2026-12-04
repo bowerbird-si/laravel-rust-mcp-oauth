@@ -128,6 +128,23 @@ impl Store {
         .await?)
     }
 
+    /// Invalidate a CIMD cache entry without deleting its grants or overwriting a newer fetch.
+    #[cfg(feature = "dev-http")]
+    pub(crate) async fn invalidate_cimd_client(&self, client: &Client, now: Timestamp) -> Result<()> {
+        if let Some(fetched) = client.metadata_fetched_at {
+            self.row(CLIENT, client.id.as_str())
+                .filter(col("registration").eq("cimd"))
+                .filter(col("metadata_fetched_at").eq(fetched))
+                .update(values! {
+                    metadata_fetched_at: Option::<Timestamp>::None,
+                    redirect_uris: Json(Vec::<String>::new()),
+                    updated_at: now,
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Insert a DCR registration. A duplicate public ID is a store error.
     pub async fn insert_dcr_client(&self, client: &ClientMetadata, now: Timestamp) -> Result<String> {
         let row = client_values(client, "dcr", now);
@@ -611,7 +628,8 @@ impl Store {
 
             if let Some(rotated) = token.rotated_at {
                 let grace = SignedDuration::from_secs(grace_seconds.into());
-                let within_grace = rotated > now.saturating_sub(grace).unwrap_or(Timestamp::MIN);
+                let elapsed = now.duration_since(rotated);
+                let within_grace = !elapsed.is_negative() && elapsed <= grace;
                 if !within_grace || !self.revoke_successor(&token, now).await? {
                     return self.replay(&token, now).await;
                 }
@@ -677,7 +695,13 @@ impl Store {
     /// successor as used even when it occurs in the same second as issuance.
     pub async fn touch_access(&self, token: &Token, now: Timestamp) -> Result<bool> {
         let cutoff = usage_cutoff(now);
-        if token.updated_at != token.created_at && token.updated_at.is_some_and(|last| last > cutoff) {
+        let last_used = token.updated_at.map(|updated| {
+            token
+                .created_at
+                .filter(|created| updated.duration_since(*created) == SignedDuration::from_secs(1))
+                .unwrap_or(updated)
+        });
+        if token.updated_at != token.created_at && last_used.is_some_and(|last| last > cutoff) {
             return Ok(self
                 .active_access(token.id, now)
                 .filter(exists(self.active_grant(&token.grant_id)))
