@@ -234,15 +234,19 @@ Authorization-server metadata:
 
 - **CIMD.** A `client_id` that is an HTTPS URL with a path is a metadata document. The document's
   `client_id` must equal the URL. It is fetched by the rules in Behaviour at the edges and cached for
-  `metadata_cache_hours`. When a refresh fails for a transient reason (timeout, connection error, 5xx), a
-  cached copy younger than `metadata_max_stale_hours` stands in. A 4xx answer or an invalid document ends
-  the cached copy and clears its callbacks. A 15-second atomic cache lock serializes refreshes per
-  client ID, including first fetches. Deployments with multiple workers use a shared cache store
-  that supports locks. A request that finds the lock held skips the fetch and uses the writer row
-  only while it is within `metadata_max_stale_hours`. Without a usable row it shows a
-  `temporarily_unavailable` problem page. A refresh updates the row only if `metadata_fetched_at`
-  still matches the value read before the fetch. An invalidation also advances that timestamp.
-  A first insert requires the row to be absent. A losing write uses the current writer row.
+  `metadata_cache_hours`. After a transient failure (timeout, connection error, 5xx), a cached copy
+  with callbacks can stand in if it is younger than `metadata_max_stale_hours` when the fallback is
+  chosen. A 4xx answer, an invalid document or the removal of a previously registered callback writes
+  an invalidation marker, even on a first fetch. The marker has an empty `redirect_uris` array and a
+  new `metadata_fetched_at` value. Client resolution refuses the marker and retries the fetch when
+  `metadata_cache_hours` elapses. Invalidation takes precedence over concurrent successful fetches,
+  including when it finishes last. A successful fetch inserts only if the row is still absent, or
+  updates only if `metadata_fetched_at` still matches the value observed before the fetch. A losing
+  positive write uses the current writer row.
+  A 15-second cache lock deduplicates refreshes when the store supports exclusion. When the lock is
+  held, a contender uses a usable writer row within the stale limit or shows a `temporarily_unavailable`
+  problem page. With the `discard` store, every request that needs a refresh fetches the document.
+  The database enforces write ordering regardless of the cache store or lease duration.
 - **DCR.** `POST /oauth/register` with JSON. Accepted: `client_name`, `redirect_uris` (an array, 1 to 10),
   `grant_types` (only `authorization_code` and `refresh_token`), `response_types` (only `code`),
   `token_endpoint_auth_method` (any value is answered as `none`), `client_uri`, `logo_uri`, `scope`,
@@ -329,9 +333,9 @@ MiniJinja, so it enables the framework's `minijinja` feature (on by default in t
   on the scope set, and the token carries exactly the approved scopes. If the code's callback is no
   longer registered, the code is spent and the exchange returns `invalid_grant`.
 - `refresh_token`: `refresh_token`, optional `resource` and `scope`. Omit `scope` or send the exact
-  approved set in any order. Wider and narrower sets return `invalid_scope`. For a narrower set the
-  description explains that the server issues the grant's full scopes. A `resource` other than the
-  configured one is `invalid_target`.
+  approved set in any order. An empty `scope` is treated as omitted (RFC 6749 §3.2). Wider and
+  narrower sets return `invalid_scope`. For a narrower set the description explains that the server
+  issues the grant's full scopes. A `resource` other than the configured one is `invalid_target`.
 - Answer: `{"access_token", "token_type": "Bearer", "expires_in", "refresh_token", "scope"}` with
   `Cache-Control: no-store`.
 

@@ -680,7 +680,7 @@ async fn the_token_grant_client_and_user_are_read_from_the_writer() {
         .assert_json_path("user", 4);
 }
 #[laravel::test(app = application)]
-async fn fake_metadata_uses_the_registry_and_validates_the_document() {
+async fn fake_metadata_uses_the_registry_and_validates_the_document(app: Application) {
     use laravel_rust_mcp_oauth::{clients::ClientRegistry, config::McpOAuthConfig};
 
     let registry = laravel::resolve::<ClientRegistry>().await.unwrap();
@@ -693,7 +693,8 @@ async fn fake_metadata_uses_the_registry_and_validates_the_document() {
         .fake_metadata(url, json!({ "client_id": "https://wrong.example/metadata.json" }))
         .await
         .unwrap();
-    let now = laravel::now().timestamp();
+    let now = "2026-12-04T12:00:00Z".parse::<Timestamp>().unwrap();
+    app.travel_to(now);
     assert!(
         registry
             .resolve(&store, config, url, now)
@@ -709,7 +710,12 @@ async fn fake_metadata_uses_the_registry_and_validates_the_document() {
         )
         .await
         .unwrap();
-    let registration = registry.resolve(&store, config, url, now).await.unwrap().unwrap();
+    app.travel(Duration::from_secs(86_400));
+    let registration = registry
+        .resolve(&store, config, url, laravel::now().timestamp())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(registration.client_id, url);
     assert_eq!(registration.registration, "cimd");
 }

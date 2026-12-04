@@ -10,7 +10,7 @@ use crate::{
     protocol::{
         cimd,
         known_clients::{self, KnownClient},
-        secret,
+        redirect_uri, secret,
     },
     store::{Client, ClientMetadata, Store},
 };
@@ -107,7 +107,7 @@ impl ClientRegistry {
                 return Ok(None);
             }
             if fresh(client, now, config.metadata_cache_hours) {
-                return Ok(cached);
+                return Ok(cached.filter(has_callbacks));
             }
         }
 
@@ -115,7 +115,7 @@ impl ClientRegistry {
         let lock = cache::lock(&key, 15.seconds())?;
         let refreshed = lock
             .get(async || {
-                self.fetch_and_store(documents, store, config, id, now, &lock)
+                self.fetch_and_store(documents, store, config, id)
                     .await
                     .map_err(laravel::Error::from)
             })
@@ -124,23 +124,21 @@ impl ClientRegistry {
             return Ok(result);
         }
 
-        let stale = Self::usable_stale(store, config, id, now).await?;
+        let stale = Self::usable_stale(store, config, id).await?;
         if stale.is_none() {
             return Err(laravel::Error::msg("the OAuth client metadata refresh is in progress").into());
         }
         Ok(stale)
     }
 
-    async fn usable_stale(
-        store: &Store,
-        config: &McpOAuthConfig,
-        id: &str,
-        now: Timestamp,
-    ) -> Result<Option<Client>> {
-        Ok(store
-            .find_client(id)
-            .await?
-            .filter(|client| is_cimd(client, id) && fresh(client, now, config.metadata_max_stale_hours)))
+    async fn usable_stale(store: &Store, config: &McpOAuthConfig, id: &str) -> Result<Option<Client>> {
+        let cached = store.find_client(id).await?;
+        let now = laravel::now().timestamp();
+        Ok(cached.filter(|client| {
+            is_cimd(client, id)
+                && has_callbacks(client)
+                && fresh(client, now, config.metadata_max_stale_hours)
+        }))
     }
 
     async fn fetch_and_store(
@@ -149,8 +147,6 @@ impl ClientRegistry {
         store: &Store,
         config: &McpOAuthConfig,
         id: &str,
-        now: Timestamp,
-        lock: &cache::Lock,
     ) -> Result<Option<Client>> {
         // A worker may have refreshed the row between our first read and acquisition.
         let observed = store.find_client(id).await?;
@@ -158,34 +154,43 @@ impl ClientRegistry {
             if !is_cimd(client, id) {
                 return Ok(None);
             }
-            if fresh(client, now, config.metadata_cache_hours) {
-                return Ok(observed);
+            if fresh(client, laravel::now().timestamp(), config.metadata_cache_hours) {
+                return Ok(observed.filter(has_callbacks));
             }
         }
 
         let document = match documents.get(id).await {
             Ok(bytes) => cimd::parse_document(id, &bytes).ok(),
-            Err(FetchError::Transient) => {
-                return Self::usable_stale(store, config, id, now).await;
-            }
+            Err(FetchError::Transient) => return Self::usable_stale(store, config, id).await,
             Err(_) => None,
         };
-        // Verify this worker still owns the lease before applying the fetch result.
-        if !lock.refresh().await? {
-            return Err(laravel::Error::msg("the OAuth client metadata refresh lost its lock").into());
-        }
-        let metadata = document.map(|document| ClientMetadata {
+        let now = laravel::now().timestamp();
+        let Some(document) = document.filter(|document| {
+            observed.as_ref().is_none_or(|client| {
+                client.redirect_uris.iter().all(|previous| {
+                    document
+                        .redirect_uris
+                        .iter()
+                        .any(|current| redirect_uri::matches(current, previous))
+                })
+            })
+        }) else {
+            store.invalidate_cimd_client(id, now).await?;
+            return Ok(None);
+        };
+
+        let metadata = ClientMetadata {
             family: known_clients::family(id, None, "", &self.known),
             client_id: document.client_id,
             name: document.client_name,
             client_uri: document.client_uri,
             logo_uri: document.logo_uri,
             redirect_uris: document.redirect_uris,
-        });
+        };
         Ok(store
-            .refresh_cimd_client(id, observed.as_ref(), metadata.as_ref(), now)
+            .refresh_cimd_client(observed.as_ref(), &metadata, now)
             .await?
-            .filter(|client| !client.redirect_uris.is_empty()))
+            .filter(has_callbacks))
     }
 }
 
@@ -197,20 +202,28 @@ fn is_cimd(client: &Client, id: &str) -> bool {
     client.registration == "cimd" && client.client_id == id
 }
 
+fn has_callbacks(client: &Client) -> bool {
+    !client.redirect_uris.is_empty()
+}
+
 fn fresh(client: &Client, now: Timestamp, hours: u32) -> bool {
     hours > 0
-        && !client.redirect_uris.is_empty()
         && client.metadata_fetched_at.is_some_and(|fetched| {
             let age = now.duration_since(fetched);
-            age >= SignedDuration::from_secs(-1) && age < SignedDuration::from_secs(i64::from(hours) * 3600)
+            (age >= SignedDuration::from_secs(-1) || !has_callbacks(client))
+                && age < SignedDuration::from_secs(i64::from(hours) * 3600)
         })
 }
+
+#[cfg(test)]
+#[path = "../tests/support_db/mod.rs"]
+mod support_db;
 
 #[cfg(test)]
 mod tests {
     use std::future::Future;
 
-    use laravel::{Application, testing::MakesConsoleRequests};
+    use laravel::Application;
     use tokio::sync::Barrier;
 
     use super::*;
@@ -229,28 +242,10 @@ mod tests {
         }
     }
 
-    fn document(id: &str, redirect: &str) -> Vec<u8> {
-        serde_json::json!({ "client_id": id, "redirect_uris": [redirect] })
+    fn document(redirects: &[&str]) -> Vec<u8> {
+        serde_json::json!({ "client_id": ID, "redirect_uris": redirects })
             .to_string()
             .into_bytes()
-    }
-
-    fn application(directory: &tempfile::TempDir) -> Application {
-        Application::configure()
-            .for_testing(env!("CARGO_MANIFEST_DIR"))
-            .with_env(
-                "DATABASE_URL",
-                format!(
-                    "sqlite://{}?mode=rwc&journal_mode=wal",
-                    directory.path().join("oauth.sqlite").display()
-                ),
-            )
-            .with_env("CACHE_STORE", "memory")
-            .with_config(|config, env| {
-                config.discover(env!("CARGO_CRATE_NAME"), env);
-            })
-            .with_migrations(crate::provider::migrations())
-            .create()
     }
 
     const ID: &str = "https://client.example/client.json";
@@ -263,26 +258,62 @@ mod tests {
         registry: ClientRegistry,
         store: Store,
         now: Timestamp,
-        _directory: tempfile::TempDir,
     }
 
     impl RefreshTest {
-        async fn new() -> Self {
-            let directory = tempfile::tempdir().unwrap();
-            let app = application(&directory);
-            app.command("migrate --force").await.assert_successful();
-            let config = McpOAuthConfig {
-                metadata_cache_hours: 0,
-                ..McpOAuthConfig::default()
-            };
-            Self {
-                _directory: directory,
-                app,
-                store: Store::new(&config).unwrap(),
-                config,
-                registry: ClientRegistry::new(vec![], Some(FakeDocuments::default())).unwrap(),
-                now: "2026-12-04T12:00:00Z".parse().unwrap(),
+        async fn run<F>(cache_store: &str, test: impl FnOnce(Self) -> F + Clone + Send + 'static)
+        where
+            F: Future<Output = ()> + Send + 'static,
+        {
+            use support_db::Backend;
+
+            let backends = [
+                Some(Backend::Sqlite),
+                #[cfg(feature = "postgres")]
+                std::env::var_os("TEST_POSTGRES_URL").map(|_| Backend::Postgres),
+                #[cfg(feature = "mysql")]
+                std::env::var_os("TEST_MYSQL_URL").map(|_| Backend::Mysql),
+            ];
+            for backend in backends.into_iter().flatten() {
+                let builder = Application::configure()
+                    .for_testing(env!("CARGO_MANIFEST_DIR"))
+                    .with_env("CACHE_STORE", cache_store)
+                    .with_config(|config, env| {
+                        config.discover(env!("CARGO_CRATE_NAME"), env);
+                    })
+                    .with_migrations(crate::provider::migrations());
+                let test = test.clone();
+                backend
+                    .run(builder, false, async |app| {
+                        let config = McpOAuthConfig {
+                            metadata_cache_hours: 1,
+                            ..McpOAuthConfig::default()
+                        };
+                        let now = "2026-12-04T12:00:00Z".parse().unwrap();
+                        app.travel_to(now);
+                        Box::pin(test(Self {
+                            app,
+                            store: Store::new(&config).unwrap(),
+                            config,
+                            registry: ClientRegistry::new(vec![], Some(FakeDocuments::default())).unwrap(),
+                            now,
+                        }))
+                        .await;
+                    })
+                    .await;
             }
+        }
+
+        fn advance(&mut self, seconds: i64) {
+            self.now = self.now.checked_add(SignedDuration::from_secs(seconds)).unwrap();
+            self.app.travel_to(self.now);
+        }
+
+        async fn assert_invalidated(&self) -> Client {
+            let client = self.store.find_client(ID).await.unwrap().unwrap();
+            assert!(client.redirect_uris.is_empty());
+            assert!(client.metadata_fetched_at.is_some());
+            client
         }
 
         async fn write(&self, callback: &str) -> Client {
@@ -314,18 +345,22 @@ mod tests {
                 resume: &resume,
                 response,
             };
-            tokio::join!(
-                self.app.scope(async || self
-                    .registry
-                    .resolve_cimd(&slow, &self.store, &self.config, ID, self.now)
-                    .await),
-                async {
-                    started.wait().await;
-                    let result = self.app.scope(async || while_fetching.await).await;
-                    resume.wait().await;
-                    result
-                },
-            )
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                tokio::join!(
+                    self.app.scope(async || self
+                        .registry
+                        .resolve_cimd(&slow, &self.store, &self.config, ID, self.now)
+                        .await),
+                    async {
+                        started.wait().await;
+                        let result = self.app.scope(async || while_fetching.await).await;
+                        resume.wait().await;
+                        result
+                    },
+                )
+            })
+            .await
+            .expect("both metadata fetches must reach the barriers")
         }
 
         async fn resolve(
@@ -338,96 +373,147 @@ mod tests {
                 .resolve_cimd(&documents, &self.store, &self.config, ID, self.now)
                 .await
         }
+
+        async fn resolve_after_lease_loss(&self, callbacks: &[&str]) -> Result<Option<Client>> {
+            let key = format!(
+                "mcp-oauth:{}:cimd:{}",
+                self.config.table_prefix,
+                secret::digest(ID)
+            );
+            cache::lock(&key, 15.seconds())
+                .unwrap()
+                .force_release()
+                .await
+                .unwrap();
+            Box::pin(self.resolve(Ok(document(callbacks)))).await
+        }
     }
 
     #[tokio::test]
-    async fn first_cimd_invalidation_excludes_a_competing_positive_fetch() {
-        let test = RefreshTest::new().await;
-        let (invalid, contender) = test
-            .race(Err(FetchError::Permanent), test.resolve(Ok(document(ID, OLD))))
-            .await;
-        assert!(contender.is_err());
-        assert!(invalid.unwrap().is_none());
-        test.app
-            .scope(async || {
-                assert!(test.store.find_client(ID).await.unwrap().is_none());
-                assert!(test.resolve(Err(FetchError::Permanent)).await.unwrap().is_none());
-            })
-            .await;
+    async fn first_invalidation_blocks_an_in_flight_positive_fetch_with_discard_cache() {
+        RefreshTest::run("discard", async |mut test| {
+            let (positive, invalid) = test
+                .race(Ok(document(&[OLD])), test.resolve(Err(FetchError::Permanent)))
+                .await;
+            assert!(invalid.unwrap().is_none());
+            assert!(positive.unwrap().is_none());
+            test.app
+                .scope(async || {
+                    test.assert_invalidated().await;
+                    assert!(test.resolve(Ok(document(&[NEW]))).await.unwrap().is_none());
+                })
+                .await;
+
+            test.advance(3600);
+            test.app
+                .scope(async || {
+                    let recovered = test.resolve(Ok(document(&[NEW]))).await.unwrap().unwrap();
+                    assert_eq!(recovered.redirect_uris, [NEW]);
+                })
+                .await;
+        })
+        .await;
     }
 
     #[tokio::test]
-    async fn a_first_success_releases_the_lock_for_later_invalidation() {
-        let test = RefreshTest::new().await;
-        let (valid, contender) = test
-            .race(Ok(document(ID, OLD)), test.resolve(Err(FetchError::Permanent)))
-            .await;
-        assert!(contender.is_err());
-        assert_eq!(valid.unwrap().unwrap().redirect_uris, [OLD]);
-        test.app
-            .scope(async || {
-                assert!(test.resolve(Err(FetchError::Permanent)).await.unwrap().is_none());
-                assert!(
-                    test.store
-                        .find_client(ID)
-                        .await
-                        .unwrap()
-                        .unwrap()
-                        .redirect_uris
-                        .is_empty()
-                );
-            })
-            .await;
+    async fn first_invalidation_clears_a_positive_fetch_that_wrote_first() {
+        RefreshTest::run("discard", async |test| {
+            let (invalid, positive) = test
+                .race(Ok(b"{}".to_vec()), test.resolve(Ok(document(&[OLD]))))
+                .await;
+            let registered = positive.unwrap().unwrap();
+            assert_eq!(registered.redirect_uris, [OLD]);
+            assert!(invalid.unwrap().is_none());
+
+            test.app
+                .scope(async || {
+                    let marker = test.assert_invalidated().await;
+                    assert_eq!(marker.id, registered.id);
+                    assert!(marker.metadata_fetched_at > registered.metadata_fetched_at);
+                })
+                .await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn callback_removal_beats_an_in_flight_refresh_of_an_existing_client() {
+        RefreshTest::run("discard", async |mut test| {
+            let registered = test.app.scope(async || test.write(OLD).await).await;
+            test.advance(3600);
+            let (positive, removal) = test
+                .race(Ok(document(&[OLD])), test.resolve(Ok(document(&[NEW]))))
+                .await;
+            assert!(removal.unwrap().is_none());
+            assert!(positive.unwrap().is_none());
+
+            test.app
+                .scope(async || {
+                    assert_eq!(test.assert_invalidated().await.id, registered.id);
+                })
+                .await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn competing_positive_fetches_return_the_first_committed_version_after_lease_loss() {
+        RefreshTest::run("memory", async |mut test| {
+            let (loser, winner) = test
+                .race(Ok(document(&[OLD])), test.resolve_after_lease_loss(&[NEW]))
+                .await;
+            assert_eq!(loser.unwrap().unwrap().redirect_uris, [NEW]);
+            let winner = winner.unwrap().unwrap();
+
+            test.advance(3600);
+            let (loser, winner_refresh) = test
+                .race(Ok(document(&[NEW])), test.resolve_after_lease_loss(&[NEW, OLD]))
+                .await;
+            let committed = winner_refresh.unwrap().unwrap();
+            assert!(committed.metadata_fetched_at > winner.metadata_fetched_at);
+            let observed = loser.unwrap().unwrap();
+            assert_eq!(observed.metadata_fetched_at, committed.metadata_fetched_at);
+            assert_eq!(observed.redirect_uris, [NEW, OLD]);
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn a_contended_refresh_uses_only_a_bounded_stale_copy() {
-        let mut test = RefreshTest::new().await;
-        test.app.scope(async || test.write(OLD).await).await;
+        RefreshTest::run("memory", async |mut test| {
+            test.app.scope(async || test.write(OLD).await).await;
+            test.advance(3600);
 
-        let (fresh, contender) = test
-            .race(Ok(document(ID, NEW)), test.resolve(Err(FetchError::Permanent)))
-            .await;
-        assert_eq!(contender.unwrap().unwrap().redirect_uris, [OLD]);
-        assert_eq!(fresh.unwrap().unwrap().redirect_uris, [NEW]);
+            let (fresh, contender) = test
+                .race(Ok(document(&[OLD])), test.resolve(Err(FetchError::Permanent)))
+                .await;
+            assert_eq!(contender.unwrap().unwrap().redirect_uris, [OLD]);
+            assert_eq!(fresh.unwrap().unwrap().redirect_uris, [OLD]);
 
-        test.now = test
-            .now
-            .checked_add(SignedDuration::from_secs(8 * 86400))
-            .unwrap();
-        let (invalid, contender) = test
-            .race(Err(FetchError::Permanent), test.resolve(Ok(document(ID, OLD))))
-            .await;
-        assert!(contender.is_err());
-        assert!(invalid.unwrap().is_none());
+            test.advance(8 * 86400);
+            let (invalid, contender) = test
+                .race(Err(FetchError::Permanent), test.resolve(Ok(document(&[OLD]))))
+                .await;
+            assert!(contender.is_err());
+            assert!(invalid.unwrap().is_none());
+        })
+        .await;
     }
 
     #[tokio::test]
-    async fn losing_conditional_cimd_writes_use_the_winner_in_both_orders() {
-        let test = RefreshTest::new().await;
-        let (loser, inserted) = test.race(Ok(document(ID, OLD)), test.write(NEW)).await;
-        assert_eq!(loser.unwrap().unwrap().redirect_uris, inserted.redirect_uris);
-        for (in_flight, winner) in [
-            (Ok(document(ID, OLD)), vec![]),
-            (Err(FetchError::Permanent), vec![NEW]),
-        ] {
-            let (loser, ()) = test
-                .race(in_flight, async {
-                    let observed = test.store.find_client(ID).await.unwrap().unwrap();
-                    if let [callback] = winner.as_slice() {
-                        test.write(callback).await;
-                    } else {
-                        test.store
-                            .refresh_cimd_client(ID, Some(&observed), None, test.now)
-                            .await
-                            .unwrap();
-                    }
+    async fn transient_failure_checks_stale_age_when_the_fetch_finishes() {
+        RefreshTest::run("memory", async |mut test| {
+            test.app.scope(async || test.write(OLD).await).await;
+            let stale_lifetime = i64::from(test.config.metadata_max_stale_hours) * 3600;
+            test.advance(stale_lifetime - 1);
+
+            let (transient, ()) = test
+                .race(Err(FetchError::Transient), async {
+                    test.app.travel(std::time::Duration::from_secs(1));
                 })
                 .await;
-            let stored = loser
-                .unwrap()
-                .map_or_else(Vec::new, |client| client.redirect_uris);
-            assert_eq!(stored, winner);
-        }
+            assert!(transient.unwrap().is_none());
+        })
+        .await;
     }
 }

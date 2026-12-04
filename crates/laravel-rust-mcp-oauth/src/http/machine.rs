@@ -201,7 +201,7 @@ async fn exchange_refresh(
             if grant.client_id != client.id {
                 return None;
             }
-            if let Some(requested) = argument(input, "scope") {
+            if let Some(requested) = argument(input, "scope").filter(|value| !value.is_empty()) {
                 match scope::narrow(Some(requested), &grant.scopes) {
                     Ok(scopes) if scope::same_set(&scopes, &grant.scopes) => {}
                     Ok(_) => {

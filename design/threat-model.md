@@ -45,10 +45,10 @@ test names are listed in `docs/security.md` once they exist.
 | Suspended or deleted user keeps access | `can_use` on every protected request; `revoke_all` for suspension, password changes and deletion; token, grant and user read from the writer, so a lagging replica can't resurrect them |
 | A disconnected client keeps a sibling token | Revoking any token of a grant revokes the whole grant |
 | A known client's callback hidden among others in a DCR registration | "Verified" is decided from the selected redirect URI, not from the registration as a whole |
-| A stale CIMD document keeps a removed callback alive | An atomic lock per client ID serializes refreshes even on first registration. Cached copies stand in during contention or after transient failures only within `metadata_max_stale_hours`. Conditional writes apply to the observed version, and a losing write reads the current row |
+| A stale CIMD document keeps a removed callback alive | A permanent failure or a callback removal writes a marker with no callbacks, even when no row exists. A positive write requires the row version observed before the fetch and reads the current row on conflict. These rules apply under any cache store. Transient failures and lock contention use only copies within the stale limit at the fallback decision |
 | A callback is removed after authorization started | Approval and code exchange check the current callbacks in their writer transactions |
 | An app chooses a name to influence rate limits | Client family is for analytics. Known CIMD IDs and known selected callbacks supply the label, and other apps are labeled `other`. Enforcement uses the grant ID or account |
-| A refresh requests fewer scopes than its tokens would carry | A supplied refresh scope must equal the approved set. Wider and narrower sets are rejected before rotation |
+| A refresh requests fewer scopes than its tokens would carry | A nonempty refresh scope must equal the approved set. Wider and narrower sets are rejected before rotation. Empty and omitted scopes use the approved set |
 | Storage outage forcing mass re-authentication | A store error gives 503, not 401 |
 | Header injection in the challenge | Quoted strings escaped in `WWW-Authenticate` |
 

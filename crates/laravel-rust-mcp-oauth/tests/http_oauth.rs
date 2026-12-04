@@ -511,6 +511,17 @@ async fn refresh_rejects_strict_subsets_without_spending_the_token(app: Applicat
 }
 
 #[laravel::test(app = application)]
+async fn refresh_treats_an_empty_scope_as_omitted(app: Application) {
+    let code = code(&app, CIMD, CALLBACK, &[]).await;
+    let pair = exchange(&app, CIMD, &code, &[]).await.assert_ok().json();
+
+    refresh(&app, CIMD, string(&pair, "refresh_token"), &[("scope", "")])
+        .await
+        .assert_ok()
+        .assert_json_path("scope", "mcp offline_access");
+}
+
+#[laravel::test(app = application)]
 async fn connections_expose_the_approved_scopes(app: Application) {
     let code = code(&app, CIMD, CALLBACK, &[]).await;
     exchange(&app, CIMD, &code, &[]).await.assert_ok();
@@ -844,10 +855,10 @@ async fn cimd_cache_uses_a_bounded_stale_copy_only_for_transient_failures(app: A
     app.get(requested(CIMD, CALLBACK, &[])).await.assert_status(401);
 
     clients.fake_metadata(CIMD, Ok(document()));
+    app.get(requested(CIMD, CALLBACK, &[])).await.assert_status(401);
+    app.travel_to("2026-12-13T12:00:00Z".parse::<Timestamp>().unwrap());
     pending(&app, CIMD, CALLBACK, &[]).await;
-    // The successful fetch and the invalidation share a clock reading, so the fetch advances
-    // the cache timestamp by one stored tick. Check after that version has expired.
-    app.travel_to("2026-12-13T12:00:01Z".parse::<Timestamp>().unwrap());
+    app.travel_to("2026-12-14T12:00:00Z".parse::<Timestamp>().unwrap());
     clients.fake_metadata(CIMD, Ok(b"{}".to_vec()));
     app.get(requested(CIMD, CALLBACK, &[])).await.assert_status(401);
     clients.fake_metadata(CIMD, Err(FetchError::Transient));

@@ -13,9 +13,9 @@ Anyone can start an authorization with any URL, so fetching is locked down:
 - local names such as `localhost` and `*.internal` are refused before any lookup;
 - no redirects, no proxy, no cookies, a 5-second timeout and at most 10 KB.
 
-When a refresh fails for a passing reason (a timeout, a connection error, a 5xx), a cached copy younger than `MCP_OAUTH_METADATA_MAX_STALE_HOURS` (7 days) stands in. A 4xx answer or an invalid document clears the cached callbacks. A 15-second cache lock allows one refresh per client ID at a time, including the first fetch. If the lock is held, the request skips the fetch and uses the cached row within the same stale limit. Without a usable row the request shows a `temporarily_unavailable` problem page. A conditional write that loses to another writer uses the current database row.
+When a refresh fails temporarily (a timeout, a connection error or a 5xx), the server can use a cached copy that is still younger than `MCP_OAUTH_METADATA_MAX_STALE_HOURS` (7 days) at the point of fallback. A 4xx, an invalid document or a removed callback clears all cached callbacks. The server records this even on the first fetch and waits for `MCP_OAUTH_METADATA_CACHE_HOURS` to elapse before it can restore a registration with a successful fetch. A successful fetch writes only if the stored row still matches what it saw before fetching. On conflict it uses the current database row.
 
-For deployments with multiple workers, use a shared cache store that supports atomic locks so every worker takes the same lock.
+A 15-second cache lock reduces duplicate fetches. If another request holds the lock, the server uses a cached copy within the same stale limit or shows a `temporarily_unavailable` problem page. With the `discard` store, every request that needs a refresh fetches the document. The database enforces the same invalidation rules with any cache store.
 
 Turn it off with `MCP_OAUTH_CIMD=false`.
 

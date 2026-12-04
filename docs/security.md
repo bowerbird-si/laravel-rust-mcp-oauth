@@ -12,7 +12,7 @@ This page lists what the crate does against each attack on an MCP sign-in, and h
 | An approval inherits broader scopes | A grant is reused only for the same scope set. Tokens carry the approved scopes |
 | Guest access across transports | Guest methods require one JSON-RPC 2.0 message in an `application/json` POST. The guard handles OPTIONS itself |
 | Two account IDs compare as one | String account keys compare byte for byte |
-| An older metadata fetch restores a removed callback | A shared cache lock serializes refreshes per client ID, including first fetches. A refresh writes only to the cache version it observed |
+| An older metadata fetch restores a removed callback | A permanent failure or callback removal clears the stored callbacks, including on the first fetch. A successful fetch writes only to the version it observed before fetching |
 | A callback is removed while the person approves or before the client exchanges a code | Approval and code exchange check the current callbacks on the writer inside their transactions |
 | Cross-site requests and framing | The approval form has a CSRF token, and the page can't be framed or cached. The redirect that carries a code sends no `Referer` |
 | Reaching your network through a metadata URL | Fetching uses HTTPS on 443 only and public addresses only, checked after resolution, with the connection pinned to them. No redirects, proxies or cookies, 5 seconds, 10 KB |

@@ -99,55 +99,43 @@ impl Store {
     /// Insert or refresh a CIMD client while retaining its internal ID.
     pub async fn upsert_cimd_client(&self, client: &ClientMetadata, now: Timestamp) -> Result<Client> {
         let observed = self.find_client(&client.client_id).await?;
-        self.refresh_cimd_client(&client.client_id, observed.as_ref(), Some(client), now)
+        self.refresh_cimd_client(observed.as_ref(), client, now)
             .await?
             .ok_or_else(|| {
                 laravel::Error::msg("the OAuth client ID is already registered through another method").into()
             })
     }
 
-    /// Apply a fetch result only to the client version observed before the fetch.
+    /// Apply a successful fetch only to the client version observed before the fetch.
     pub(crate) async fn refresh_cimd_client(
         &self,
-        id: &str,
         observed: Option<&Client>,
-        metadata: Option<&ClientMetadata>,
+        metadata: &ClientMetadata,
         now: Timestamp,
     ) -> Result<Option<Client>> {
+        let id = metadata.client_id.as_str();
         if let Some(client) = observed {
             let row = self
                 .row(CLIENT, client.id.as_str())
                 .filter(col("registration").eq("cimd"))
                 .filter(col("client_id").eq(id));
-            let (row, fetched_at) = if let Some(fetched) = client.metadata_fetched_at {
-                // Stored precision also applies to bound timestamps. Advance one tick even if
-                // two refreshes use the same clock reading.
-                let precision = db::default_connection()?.configuration().time_precision.min(6);
-                let tick = SignedDuration::from_nanos(10_i64.pow(9 - u32::from(precision)));
-                (
-                    row.filter(col("metadata_fetched_at").eq(fetched)),
-                    now.max(fetched.checked_add(tick).map_err(laravel::Error::from)?),
-                )
+            let row = if let Some(fetched) = client.metadata_fetched_at {
+                row.filter(col("metadata_fetched_at").eq(fetched))
             } else {
-                (row.filter(col("metadata_fetched_at").is_null()), now)
+                row.filter(col("metadata_fetched_at").is_null())
             };
-            let changes = match metadata {
-                Some(metadata) => values! {
-                    name: metadata.name.as_deref(),
-                    client_uri: metadata.client_uri.as_deref(),
-                    logo_uri: metadata.logo_uri.as_deref(),
-                    redirect_uris: Json(&metadata.redirect_uris),
-                    family: metadata.family.as_str(),
-                },
-                None => values! { redirect_uris: Json(Vec::<String>::new()) },
-            };
-            row.update(
-                changes
-                    .set("metadata_fetched_at", fetched_at)
-                    .set("updated_at", now),
-            )
+            let fetched_at = next_metadata_version(client.metadata_fetched_at, now)?;
+            row.update(values! {
+                name: metadata.name.as_deref(),
+                client_uri: metadata.client_uri.as_deref(),
+                logo_uri: metadata.logo_uri.as_deref(),
+                redirect_uris: Json(&metadata.redirect_uris),
+                family: metadata.family.as_str(),
+                metadata_fetched_at: fetched_at,
+                updated_at: now,
+            })
             .await?;
-        } else if let Some(metadata) = metadata {
+        } else {
             let row = client_values(metadata, "cimd", now)
                 .set("id", laravel::str::ulid().to_string())
                 .set("metadata_fetched_at", now);
@@ -160,6 +148,48 @@ impl Store {
             .find_client(id)
             .await?
             .filter(|client| client.registration == "cimd" && client.client_id == id))
+    }
+
+    /// Persist an invalidation even if this fetch started before the first registration.
+    ///
+    /// An empty callback array and a new metadata timestamp mark the client unusable until
+    /// another successful fetch after the cache period. The internal ID stays stable.
+    pub(crate) async fn invalidate_cimd_client(&self, id: &str, now: Timestamp) -> Result<()> {
+        Ok(db::transaction(async |_| {
+            let clients = self.table(CLIENT);
+            let empty_callbacks: &[String] = &[];
+            // The no-op conflict update locks the current row through the timestamp update.
+            // SQLite takes its write lock here, before any read in the transaction.
+            clients
+                .upsert(
+                    values! {
+                        id: laravel::str::ulid().to_string(),
+                        client_id: id,
+                        registration: "cimd",
+                        redirect_uris: Json(empty_callbacks),
+                        family: "other",
+                        created_at: now,
+                        updated_at: now,
+                    },
+                    ["client_id"],
+                    values! { id: col(format!("{}.id", self.name(CLIENT))) },
+                )
+                .await?;
+            let row = clients
+                .filter(col("client_id").eq(id))
+                .filter(col("registration").eq("cimd"));
+            if let Some(client) = row.clone().first::<Client>().await? {
+                let fetched_at = next_metadata_version(client.metadata_fetched_at, now)?;
+                row.update(values! {
+                    redirect_uris: Json(empty_callbacks),
+                    metadata_fetched_at: fetched_at,
+                    updated_at: now,
+                })
+                .await?;
+            }
+            Ok(())
+        })
+        .await?)
     }
 
     /// Insert a DCR registration. A duplicate public ID is a store error.
@@ -897,6 +927,16 @@ fn usage_cutoff(now: Timestamp) -> Timestamp {
 fn days_before(now: Timestamp, days: u32) -> Timestamp {
     now.saturating_sub(SignedDuration::from_secs(i64::from(days) * 86_400))
         .unwrap_or(Timestamp::MIN)
+}
+
+fn next_metadata_version(previous: Option<Timestamp>, now: Timestamp) -> laravel::Result<Timestamp> {
+    let Some(previous) = previous else {
+        return Ok(now);
+    };
+    // Advance by a stored tick even if multiple workers finish at the same clock reading.
+    let precision = db::default_connection()?.configuration().time_precision.min(6);
+    let tick = SignedDuration::from_nanos(10_i64.pow(9 - u32::from(precision)));
+    Ok(now.max(previous.checked_add(tick).map_err(laravel::Error::from)?))
 }
 
 fn client_values(client: &ClientMetadata, registration: &str, now: Timestamp) -> Values {
