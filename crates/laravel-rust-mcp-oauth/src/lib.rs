@@ -22,9 +22,23 @@ pub mod error;
 #[cfg(feature = "dev-foundation")]
 pub mod events;
 #[cfg(feature = "dev-foundation")]
+pub mod hooks;
+#[cfg(feature = "dev-foundation")]
 pub mod provider;
 #[cfg(feature = "dev-foundation")]
 pub mod store;
+
+#[cfg(feature = "dev-http")]
+pub mod clients;
+#[cfg(feature = "dev-http")]
+pub mod http;
+
+#[cfg(feature = "dev-guard")]
+pub mod facade;
+#[cfg(feature = "dev-guard")]
+pub mod guard;
+#[cfg(feature = "dev-guard")]
+pub mod testing;
 
 /// The version of this crate.
 ///

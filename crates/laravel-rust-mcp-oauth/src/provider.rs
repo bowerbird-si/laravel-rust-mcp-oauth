@@ -1,6 +1,6 @@
 //! Laravel package registration and hooks for the OAuth flow.
 
-use std::{future::Future, marker::PhantomData, pin::Pin, sync::Arc};
+use std::{future::Future, marker::PhantomData, sync::Arc};
 
 use laravel::auth::UserProvider;
 use laravel::config::{Config, Env, Section};
@@ -14,7 +14,7 @@ use crate::store::{Grant, Store};
 
 laravel::db::migrations!(fn migrations = "database/migrations");
 
-type Hook<T, R> = Arc<dyn Fn(T) -> Pin<Box<dyn Future<Output = laravel::Result<R>> + Send>> + Send + Sync>;
+use crate::hooks::{Hook, Hooks};
 
 /// A placeholder for an application-supplied trusted client definition.
 #[derive(Clone)]
@@ -128,6 +128,16 @@ impl<P: UserProvider> ServiceProvider for McpOAuthServiceProvider<P> {
         let migrate = config.migrations;
         let schedule = config.schedule_prune;
         let integers = self.integer_user_ids;
+        let hooks = Hooks::<P::User> {
+            can_approve: self.can_approve.clone(),
+            can_use: self.can_use.clone(),
+            on_grant: self.on_grant.clone(),
+            register_url: self.register_url.clone(),
+        };
+        app.singleton(move |_: Container| {
+            let hooks = hooks.clone();
+            async move { Ok(hooks) }
+        });
         app.singleton(move |app: Container| async move {
             let store = Store::new(app.config().section::<McpOAuthConfig>()).map_err(framework_error)?;
             Ok(if integers {

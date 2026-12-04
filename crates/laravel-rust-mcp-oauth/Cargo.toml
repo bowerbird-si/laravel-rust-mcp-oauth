@@ -22,6 +22,8 @@ all-features = true
 dev-protocol = ["dep:unicode-normalization"]
 dev-fetch = []
 dev-foundation = ["dep:laravel-rust"]
+dev-http = ["dev-protocol", "dev-fetch", "dev-foundation"]
+dev-guard = ["dev-protocol", "dev-foundation"]
 # The database the tables live in. Applications usually enable the driver through their own
 # `laravel-rust` dependency; these exist for standalone builds such as docs.rs
 # (laravel/rust-framework#419).
