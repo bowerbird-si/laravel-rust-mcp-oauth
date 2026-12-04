@@ -18,9 +18,10 @@ authors.workspace = true
 all-features = true
 
 [features]
-# The database the tables live in. Applications usually enable the driver through their own
-# `laravel-rust` dependency; these exist for standalone builds such as docs.rs
-# (laravel/rust-framework#419).
+# The database the tables live in. Laravel for Rust 0.2 doesn't compile its database layer without a
+# driver (laravel/rust-framework#419), so the crate enables PostgreSQL by default. With MySQL or
+# SQLite, depend on it with `default-features = false` and your driver's feature.
+default = ["postgres"]
 postgres = ["laravel-rust/database-postgres"]
 mysql = ["laravel-rust/database-mysql"]
 sqlite = ["laravel-rust/database-sqlite"]

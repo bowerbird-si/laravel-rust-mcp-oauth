@@ -31,4 +31,4 @@ TEST_POSTGRES_URL = "{postgres_url}"
 TEST_MYSQL_URL = "{mysql_url}"
 
 [ci.skip]
-# step = "Why this step doesn't apply, in a sentence."
+features = "Laravel for Rust 0.2 doesn't compile its database layer without a driver (laravel/rust-framework#419), so the crate can't build with no default features until that is fixed."

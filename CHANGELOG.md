@@ -8,7 +8,7 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [0.1.0] - 2026-12-05
 
-First release. Requires `laravel-rust` 0.2 and Rust 1.99.
+First release. Requires `laravel-rust` 0.2 and Rust 1.99. The `postgres` feature is on by default; MySQL and SQLite applications use `default-features = false` with `mysql` or `sqlite` (laravel/rust-framework#419).
 
 ### Added
 

@@ -15,6 +15,13 @@ This page adds the crate to a Laravel for Rust application and connects an AI as
 laravel-rust-mcp-oauth = "0.1"
 ```
 
+The crate enables the PostgreSQL driver by default, because Laravel for Rust 0.2 doesn't compile its database layer without one (laravel/rust-framework#419). With MySQL or SQLite, pick your driver instead:
+
+```toml
+[dependencies]
+laravel-rust-mcp-oauth = { version = "0.1", default-features = false, features = ["mysql"] } # or "sqlite"
+```
+
 Register the service provider with your user provider, the same one your session guard uses:
 
 ```rust
