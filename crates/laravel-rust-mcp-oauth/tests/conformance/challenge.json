@@ -1,0 +1,72 @@
+{
+  "name": "Unauthenticated Streamable HTTP requests",
+  "steps": [
+    {
+      "name": "Ping with the JSON and SSE Accept types",
+      "request": {
+        "method": "POST",
+        "path": "/mcp",
+        "headers": {
+          "accept": "application/json, text/event-stream"
+        },
+        "body": {
+          "json": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "ping"
+          }
+        }
+      },
+      "expect": {
+        "status": 401,
+        "headers": {
+          "cache-control": {
+            "equals": "no-store"
+          },
+          "www-authenticate": {
+            "equals": "Bearer resource_metadata=\"${origin}/.well-known/oauth-protected-resource/mcp\", scope=\"mcp\""
+          }
+        }
+      }
+    },
+    {
+      "name": "GET is challenged before opening a stream",
+      "request": {
+        "method": "GET",
+        "path": "/mcp",
+        "headers": {
+          "accept": "text/event-stream"
+        }
+      },
+      "expect": {
+        "status": 401,
+        "headers": {
+          "cache-control": {
+            "equals": "no-store"
+          },
+          "www-authenticate": {
+            "equals": "Bearer resource_metadata=\"${origin}/.well-known/oauth-protected-resource/mcp\", scope=\"mcp\""
+          }
+        }
+      }
+    },
+    {
+      "name": "DELETE is challenged before method rejection",
+      "request": {
+        "method": "DELETE",
+        "path": "/mcp"
+      },
+      "expect": {
+        "status": 401,
+        "headers": {
+          "cache-control": {
+            "equals": "no-store"
+          },
+          "www-authenticate": {
+            "equals": "Bearer resource_metadata=\"${origin}/.well-known/oauth-protected-resource/mcp\", scope=\"mcp\""
+          }
+        }
+      }
+    }
+  ]
+}

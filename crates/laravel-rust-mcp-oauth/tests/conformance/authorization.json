@@ -1,0 +1,458 @@
+{
+  "name": "Public registration, approval, redirects and token exchange",
+  "steps": [
+    {
+      "name": "Register a native client that requests a secret",
+      "request": {
+        "method": "POST",
+        "path": "/oauth/register",
+        "body": {
+          "json": {
+            "client_name": "Example CLI",
+            "redirect_uris": [
+              "http://127.0.0.1:53421/callback?kept=yes"
+            ],
+            "application_type": "native",
+            "scope": "mcp:use mcp offline_access",
+            "token_endpoint_auth_method": "client_secret_post",
+            "grant_types": [
+              "authorization_code",
+              "refresh_token"
+            ],
+            "response_types": [
+              "code"
+            ]
+          }
+        }
+      },
+      "expect": {
+        "status": 201,
+        "headers": {
+          "cache-control": {
+            "equals": "no-store"
+          }
+        },
+        "json": {
+          "/token_endpoint_auth_method": {
+            "equals": "none"
+          },
+          "/application_type": {
+            "equals": "native"
+          },
+          "/scope": {
+            "equals": "mcp:use mcp offline_access"
+          },
+          "/redirect_uris": {
+            "equals": [
+              "http://127.0.0.1:53421/callback?kept=yes"
+            ]
+          },
+          "/client_secret": {
+            "absent": true
+          }
+        }
+      },
+      "capture": {
+        "client_id": {
+          "json": "/client_id"
+        }
+      }
+    },
+    {
+      "name": "A trusted callback receives invalid_target and issuer",
+      "request": {
+        "method": "GET",
+        "path": "/oauth/authorize",
+        "query": {
+          "client_id": "${client_id}",
+          "redirect_uri": "http://127.0.0.1:53421/callback?kept=yes",
+          "response_type": "code",
+          "state": "  state += café  ",
+          "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+          "code_challenge_method": "S256",
+          "resource": "${origin}/elsewhere",
+          "scope": "mcp:use mcp offline_access"
+        }
+      },
+      "expect": {
+        "status": 303,
+        "headers": {
+          "location": {
+            "contains": "http://127.0.0.1:53421/callback?kept=yes&"
+          },
+          "cache-control": {
+            "equals": "private, no-store"
+          },
+          "referrer-policy": {
+            "equals": "no-referrer"
+          }
+        },
+        "location_query": {
+          "iss": {
+            "equals": "${origin}"
+          },
+          "state": {
+            "equals": "  state += café  "
+          },
+          "kept": {
+            "equals": "yes"
+          },
+          "error": {
+            "equals": "invalid_target"
+          },
+          "code": {
+            "absent": true
+          }
+        }
+      }
+    },
+    {
+      "name": "A trusted callback receives an invalid PKCE request and issuer",
+      "request": {
+        "method": "GET",
+        "path": "/oauth/authorize",
+        "query": {
+          "client_id": "${client_id}",
+          "redirect_uri": "http://127.0.0.1:53421/callback?kept=yes",
+          "response_type": "code",
+          "state": "  state += café  ",
+          "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+          "code_challenge_method": "plain",
+          "resource": "${origin}/mcp",
+          "scope": "mcp:use mcp offline_access"
+        }
+      },
+      "expect": {
+        "status": 303,
+        "headers": {
+          "location": {
+            "contains": "http://127.0.0.1:53421/callback?kept=yes&"
+          },
+          "cache-control": {
+            "equals": "private, no-store"
+          },
+          "referrer-policy": {
+            "equals": "no-referrer"
+          }
+        },
+        "location_query": {
+          "iss": {
+            "equals": "${origin}"
+          },
+          "state": {
+            "equals": "  state += café  "
+          },
+          "kept": {
+            "equals": "yes"
+          },
+          "error": {
+            "equals": "invalid_request"
+          },
+          "code": {
+            "absent": true
+          }
+        }
+      }
+    },
+    {
+      "name": "Sign in the test account",
+      "request": {
+        "method": "GET",
+        "path": "/test/sign-in"
+      },
+      "expect": {
+        "status": 204
+      }
+    },
+    {
+      "name": "Begin an approval the user will deny",
+      "request": {
+        "method": "GET",
+        "path": "/oauth/authorize",
+        "query": {
+          "client_id": "${client_id}",
+          "redirect_uri": "http://127.0.0.1:53421/callback?kept=yes",
+          "response_type": "code",
+          "state": "  state += café  ",
+          "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+          "code_challenge_method": "S256",
+          "resource": "${origin}/mcp",
+          "scope": "mcp:use mcp offline_access"
+        }
+      },
+      "expect": {
+        "status": 303
+      },
+      "capture": {
+        "denied_path": "location_path"
+      }
+    },
+    {
+      "name": "Read the denial form's CSRF field",
+      "request": {
+        "method": "GET",
+        "path": "${denied_path}"
+      },
+      "expect": {
+        "status": 200
+      },
+      "capture": {
+        "deny_csrf": {
+          "body_between": [
+            "name=\"_token\" value=\"",
+            "\""
+          ]
+        }
+      }
+    },
+    {
+      "name": "A user denial redirects with state and issuer",
+      "request": {
+        "method": "POST",
+        "path": "${denied_path}",
+        "body": {
+          "form": {
+            "decision": "deny",
+            "_token": "${deny_csrf}"
+          }
+        }
+      },
+      "expect": {
+        "status": 303,
+        "headers": {
+          "location": {
+            "contains": "http://127.0.0.1:53421/callback?kept=yes&"
+          },
+          "cache-control": {
+            "equals": "private, no-store"
+          },
+          "referrer-policy": {
+            "equals": "no-referrer"
+          }
+        },
+        "location_query": {
+          "iss": {
+            "equals": "${origin}"
+          },
+          "state": {
+            "equals": "  state += café  "
+          },
+          "kept": {
+            "equals": "yes"
+          },
+          "error": {
+            "equals": "access_denied"
+          },
+          "code": {
+            "absent": true
+          }
+        }
+      }
+    },
+    {
+      "name": "Request MCP access with an extra unknown scope",
+      "request": {
+        "method": "GET",
+        "path": "/oauth/authorize",
+        "query": {
+          "client_id": "${client_id}",
+          "redirect_uri": "http://127.0.0.1:53421/callback?kept=yes",
+          "response_type": "code",
+          "state": "  state += café  ",
+          "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+          "code_challenge_method": "S256",
+          "resource": "${origin}/mcp",
+          "scope": "mcp:use mcp offline_access"
+        }
+      },
+      "expect": {
+        "status": 303
+      },
+      "capture": {
+        "approval_path": "location_path"
+      }
+    },
+    {
+      "name": "Read the approval form's CSRF field",
+      "request": {
+        "method": "GET",
+        "path": "${approval_path}"
+      },
+      "expect": {
+        "status": 200
+      },
+      "capture": {
+        "approval_csrf": {
+          "body_between": [
+            "name=\"_token\" value=\"",
+            "\""
+          ]
+        }
+      }
+    },
+    {
+      "name": "Approval redirects with a code, state and issuer",
+      "request": {
+        "method": "POST",
+        "path": "${approval_path}",
+        "body": {
+          "form": {
+            "decision": "approve",
+            "_token": "${approval_csrf}"
+          }
+        }
+      },
+      "expect": {
+        "status": 303,
+        "headers": {
+          "location": {
+            "contains": "http://127.0.0.1:53421/callback?kept=yes&"
+          },
+          "cache-control": {
+            "equals": "private, no-store"
+          },
+          "referrer-policy": {
+            "equals": "no-referrer"
+          }
+        },
+        "location_query": {
+          "iss": {
+            "equals": "${origin}"
+          },
+          "state": {
+            "equals": "  state += café  "
+          },
+          "kept": {
+            "equals": "yes"
+          },
+          "code": {
+            "type": "string"
+          },
+          "error": {
+            "absent": true
+          }
+        }
+      },
+      "capture": {
+        "code": {
+          "location_query": "code"
+        }
+      }
+    },
+    {
+      "name": "Code exchange drops mcp:use and grants offline_access",
+      "request": {
+        "method": "POST",
+        "path": "/oauth/token",
+        "body": {
+          "form": {
+            "grant_type": "authorization_code",
+            "client_id": "${client_id}",
+            "redirect_uri": "http://127.0.0.1:53421/callback?kept=yes",
+            "code": "${code}",
+            "code_verifier": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+            "resource": "${origin}/mcp"
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "cache-control": {
+            "equals": "no-store"
+          }
+        },
+        "json": {
+          "/token_type": {
+            "equals": "Bearer"
+          },
+          "/scope": {
+            "equals": "mcp offline_access"
+          },
+          "/expires_in": {
+            "type": "number"
+          },
+          "/access_token": {
+            "type": "string"
+          },
+          "/refresh_token": {
+            "type": "string"
+          }
+        }
+      },
+      "capture": {
+        "refresh": {
+          "json": "/refresh_token"
+        }
+      }
+    },
+    {
+      "name": "A refresh for a different resource returns invalid_target",
+      "request": {
+        "method": "POST",
+        "path": "/oauth/token",
+        "body": {
+          "form": {
+            "grant_type": "refresh_token",
+            "client_id": "${client_id}",
+            "refresh_token": "${refresh}",
+            "resource": "${origin}/elsewhere"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "headers": {
+          "cache-control": {
+            "equals": "no-store"
+          }
+        },
+        "json": {
+          "/error": {
+            "equals": "invalid_target"
+          }
+        }
+      }
+    },
+    {
+      "name": "Refresh returns a non-cacheable token response",
+      "request": {
+        "method": "POST",
+        "path": "/oauth/token",
+        "body": {
+          "form": {
+            "grant_type": "refresh_token",
+            "client_id": "${client_id}",
+            "refresh_token": "${refresh}",
+            "resource": "${origin}/mcp"
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "cache-control": {
+            "equals": "no-store"
+          }
+        },
+        "json": {
+          "/token_type": {
+            "equals": "Bearer"
+          },
+          "/scope": {
+            "equals": "mcp offline_access"
+          },
+          "/expires_in": {
+            "type": "number"
+          },
+          "/access_token": {
+            "type": "string"
+          },
+          "/refresh_token": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ]
+}

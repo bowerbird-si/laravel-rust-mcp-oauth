@@ -1,0 +1,151 @@
+{
+  "name": "Protected resource and authorization server discovery",
+  "steps": [
+    {
+      "name": "Root protected-resource metadata",
+      "request": {
+        "method": "GET",
+        "path": "/.well-known/oauth-protected-resource"
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "cache-control": {
+            "equals": "public, max-age=300"
+          },
+          "access-control-allow-origin": {
+            "equals": "*"
+          }
+        },
+        "json": {
+          "/resource": {
+            "equals": "${origin}/mcp"
+          },
+          "/authorization_servers": {
+            "equals": [
+              "${origin}"
+            ]
+          },
+          "/scopes_supported": {
+            "equals": [
+              "mcp",
+              "offline_access"
+            ]
+          },
+          "/bearer_methods_supported": {
+            "equals": [
+              "header"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "Path-inserted protected-resource metadata",
+      "request": {
+        "method": "GET",
+        "path": "/.well-known/oauth-protected-resource/mcp"
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "cache-control": {
+            "equals": "public, max-age=300"
+          },
+          "access-control-allow-origin": {
+            "equals": "*"
+          }
+        },
+        "json": {
+          "/resource": {
+            "equals": "${origin}/mcp"
+          },
+          "/authorization_servers": {
+            "equals": [
+              "${origin}"
+            ]
+          },
+          "/scopes_supported": {
+            "equals": [
+              "mcp",
+              "offline_access"
+            ]
+          },
+          "/bearer_methods_supported": {
+            "equals": [
+              "header"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "Authorization-server metadata",
+      "request": {
+        "method": "GET",
+        "path": "/.well-known/oauth-authorization-server"
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "cache-control": {
+            "equals": "public, max-age=300"
+          },
+          "access-control-allow-origin": {
+            "equals": "*"
+          }
+        },
+        "json": {
+          "/issuer": {
+            "equals": "${origin}"
+          },
+          "/authorization_endpoint": {
+            "equals": "${origin}/oauth/authorize"
+          },
+          "/token_endpoint": {
+            "equals": "${origin}/oauth/token"
+          },
+          "/registration_endpoint": {
+            "equals": "${origin}/oauth/register"
+          },
+          "/revocation_endpoint": {
+            "equals": "${origin}/oauth/revoke"
+          },
+          "/response_types_supported": {
+            "equals": [
+              "code"
+            ]
+          },
+          "/grant_types_supported": {
+            "equals": [
+              "authorization_code",
+              "refresh_token"
+            ]
+          },
+          "/code_challenge_methods_supported": {
+            "equals": [
+              "S256"
+            ]
+          },
+          "/token_endpoint_auth_methods_supported": {
+            "equals": [
+              "none"
+            ]
+          },
+          "/client_id_metadata_document_supported": {
+            "equals": true
+          },
+          "/authorization_response_iss_parameter_supported": {
+            "equals": true
+          },
+          "/scopes_supported": {
+            "equals": [
+              "mcp",
+              "offline_access"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

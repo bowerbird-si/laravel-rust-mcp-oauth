@@ -13,6 +13,7 @@ authors = ["Bowerbird SI"]
 
 [workspace.dependencies]
 laravel-rust = { version = "0.2", default-features = false }
+rmcp = { version = "3.12.1", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

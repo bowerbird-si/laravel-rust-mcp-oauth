@@ -48,5 +48,7 @@ workspace = true
 [dev-dependencies]
 laravel-rust = { workspace = true, features = ["database-sqlite"] }
 proptest = "1.12.0"
+reqwest = { version = "0.13", default-features = false, features = ["cookies", "form", "json", "query"] }
+rmcp = { workspace = true, features = ["auth", "client", "transport-streamable-http-client-reqwest"] }
 tempfile = "3.27"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
