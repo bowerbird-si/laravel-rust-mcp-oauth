@@ -1054,6 +1054,9 @@ impl Store {
 }
 
 /// Check decoded times in keyset batches, locking and deleting candidates in each transaction.
+///
+/// The sweep stops at the highest ID that existed when it started, so rows inserted while it runs
+/// can't keep it on one table forever; a later sweep picks them up.
 async fn prune_batches<Id, Row, DeleteFuture, const N: usize>(
     query: &Builder,
     columns: [&str; N],
@@ -1064,8 +1067,25 @@ where
     Row: FromRow + Send,
     DeleteFuture: Future<Output = laravel::Result<u64>> + Send,
     Id: Clone + IntoExpr + Send + Sync,
+    (Id,): FromRow + Send,
 {
-    let rows = query.clone().select(columns).order_by(col("id").asc());
+    let highest = query
+        .clone()
+        .select(["id"])
+        .order_by(col("id").desc())
+        .limit(1)
+        .get::<(Id,)>()
+        .await?
+        .into_iter()
+        .next();
+    let Some((highest,)) = highest else {
+        return Ok(0);
+    };
+    let rows = query
+        .clone()
+        .select(columns)
+        .filter(col("id").le(highest))
+        .order_by(col("id").asc());
     let mut after = None;
     let mut count = 0;
     loop {

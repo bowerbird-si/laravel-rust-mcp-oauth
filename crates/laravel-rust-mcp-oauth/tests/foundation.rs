@@ -1531,3 +1531,75 @@ storage_tests!(sqlite, Backend::Sqlite);
 storage_tests!(postgres, Backend::Postgres);
 #[cfg(feature = "mysql")]
 storage_tests!(mysql, Backend::Mysql);
+
+#[tokio::test]
+async fn a_prune_sweep_stops_at_the_rows_that_existed_when_it_started() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let inserted = Arc::new(AtomicU32::new(0));
+    let app_builder = builder().with_events({
+        let inserted = inserted.clone();
+        move |events, _| {
+            events.listen(move |event: event::Event<GrantRevoked>| {
+                let inserted = inserted.clone();
+                async move {
+                    // Each pruned grant makes a newer stale grant appear, as a busy server would.
+                    // An unbounded sweep would keep chasing them; cap it so a regression fails fast.
+                    let round = if event.reason == RevocationReason::Prune {
+                        inserted.fetch_add(1, Ordering::SeqCst)
+                    } else {
+                        u32::MAX
+                    };
+                    if round < 20 {
+                        let store = laravel::resolve::<Store>().await?;
+                        let old = seconds(now(), -91 * 86_400);
+                        let client = store
+                            .insert_dcr_client(&client(&format!("mcp_c_newcomer_{round}")), now())
+                            .await
+                            .map_err(|error| laravel::Error::msg(error.to_string()))?;
+                        let grant = store
+                            .create_or_reuse_grant("43", &client, "example", &["mcp".into()], old)
+                            .await
+                            .map_err(|error| laravel::Error::msg(error.to_string()))?;
+                        store
+                            .revoke(&grant.id, "43", RevocationReason::Application, old)
+                            .await
+                            .map_err(|error| laravel::Error::msg(error.to_string()))?;
+                    }
+                    Ok::<(), laravel::Error>(())
+                }
+            });
+        }
+    });
+    Backend::Sqlite
+        .run(app_builder, false, |app| async move {
+            app.scope(async || {
+                let store = laravel::resolve::<Store>().await.unwrap();
+                let old = seconds(now(), -91 * 86_400);
+                let client = store
+                    .insert_dcr_client(&client("mcp_c_seed"), now())
+                    .await
+                    .unwrap();
+                let grant = store
+                    .create_or_reuse_grant("42", &client, "example", &["mcp".into()], old)
+                    .await
+                    .unwrap();
+                assert!(
+                    store
+                        .revoke(&grant.id, "42", RevocationReason::Application, old)
+                        .await
+                        .unwrap()
+                );
+
+                let pruned = store.prune(now(), 90).await.unwrap();
+
+                assert_eq!(
+                    pruned.grants, 1,
+                    "the sweep must not chase grants inserted while it runs"
+                );
+                assert_eq!(inserted.load(Ordering::SeqCst), 1);
+            })
+            .await;
+        })
+        .await;
+}
