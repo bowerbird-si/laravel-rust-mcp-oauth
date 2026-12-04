@@ -6,6 +6,26 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+// Modules under construction sit behind temporary `dev-*` features, so a half-written module
+// doesn't break the others' builds. The features go away before the first release.
+
+#[cfg(feature = "dev-protocol")]
+pub mod protocol;
+
+#[cfg(feature = "dev-fetch")]
+pub mod fetch;
+
+#[cfg(feature = "dev-foundation")]
+pub mod config;
+#[cfg(feature = "dev-foundation")]
+pub mod error;
+#[cfg(feature = "dev-foundation")]
+pub mod events;
+#[cfg(feature = "dev-foundation")]
+pub mod provider;
+#[cfg(feature = "dev-foundation")]
+pub mod store;
+
 /// The version of this crate.
 ///
 /// ```
