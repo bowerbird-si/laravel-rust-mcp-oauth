@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Approve connection</title>
+  <title>Connect an app to {{ service_name }}</title>
   <style>
     :root { color-scheme: light dark; }
     body { font: 1rem/1.55 system-ui, sans-serif; margin: 0; }
@@ -17,31 +17,37 @@
 </head>
 <body>
   <main>
-    <h1>Connect to {{ app.name }}</h1>
     {% if app.verdict == "Verified" %}
-    <p>Verified application · {{ app.host }}</p>
+    <h1>Connect {{ app.name }} to {{ service_name }}?</h1>
+    <p>{{ app.name }} wants to use {{ service_name }} with your account. Its details come from {{ app.host }}.</p>
     {% elif app.verdict == "Lookalike" %}
-    <aside><strong>Cancel this request.</strong> The application claims a protected name without verified evidence. Its host is {{ app.host }}.</aside>
+    <h1>This app isn't {{ app.imitates }}</h1>
+    <aside role="alert"><strong>Cancel this request.</strong> An app that calls itself “{{ app.claimed_name }}” is asking to use {{ service_name }} with your account, but it doesn't come from {{ app.imitates }}. Its details come from {{ app.host }}.</aside>
     {% else %}
-    <aside><strong>Unreviewed application.</strong> Continue only if you trust {{ app.host }}.</aside>
+    <h1>Connect an app to {{ service_name }}?</h1>
+    <p>An app{% if app.claimed_name %} that calls itself “{{ app.claimed_name }}”{% endif %} wants to use {{ service_name }} with your account. {{ service_name }} hasn't reviewed it. Its details come from {{ app.host }}.</p>
+    <aside>Only continue if you just added {{ service_name }} to this app yourself. If someone sent you this link, cancel.</aside>
     {% endif %}
     {% if app.local %}
-    <aside>This connection returns to a program on this computer. Continue only if you started the request in that program.</aside>
+    <aside>This connects a program on this computer. Only continue if you started it yourself.</aside>
     {% endif %}
-    <h2>Requested permissions</h2>
+    {% if scopes %}
+    <h2>It will be able to</h2>
     <ul>
       {% for line in scopes %}<li>{{ line.label }}</li>{% endfor %}
     </ul>
+    {% endif %}
     {% if user %}
-    <p>Signed in as <strong>{{ user.name }}</strong>{% if user.email %} ({{ user.email }}){% endif %}.</p>
-    {% if not available %}<p>This account cannot approve the connection.</p>{% endif %}
+    <p>You're signed in as <strong>{{ user.name }}</strong>{% if user.email %} ({{ user.email }}){% endif %}.</p>
+    {% if not available %}<p>This account can't approve connections.</p>{% endif %}
     <form method="post" action="{{ decide_url }}">
       <input type="hidden" name="_token" value="{{ csrf_token }}">
-      {% if available %}<button type="submit" name="decision" value="approve">Approve</button>{% endif %}
+      {% if available %}<button type="submit" name="decision" value="approve">Connect</button>{% endif %}
       <button type="submit" name="decision" value="deny">Cancel</button>
-      <button type="submit" name="decision" value="switch">Switch account</button>
+      <button type="submit" name="decision" value="switch">Use another account</button>
     </form>
     {% else %}
+    <p>Log in to {{ service_name }} to continue.</p>
     <p><a href="{{ sign_in_url }}">Log in</a>{% if register_url %} · <a href="{{ register_url }}">Create an account</a>{% endif %}</p>
     {% endif %}
   </main>

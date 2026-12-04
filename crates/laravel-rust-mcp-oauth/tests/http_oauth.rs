@@ -539,7 +539,7 @@ async fn approval_uses_the_selected_callback_and_applies_csrf_and_security_heade
         .assert_header("referrer-policy", "same-origin")
         .assert_header("cache-control", "private, no-store")
         .assert_see("Example Client")
-        .assert_see("Verified application")
+        .assert_see("Its details come from")
         .assert_see("Jane Van Placeholder")
         .assert_see("Read the workspace.")
         .assert_see_html(r#"name="_token""#);
@@ -565,7 +565,7 @@ async fn approval_uses_the_selected_callback_and_applies_csrf_and_security_heade
     app.get(&verified)
         .acting_as(&User("blocked"))
         .await
-        .assert_see("This account cannot approve")
+        .assert_see("approve connections.")
         .assert_dont_see_html(r#"value="approve""#);
     decide(&app, &verified, &User("blocked"), "approve")
         .await

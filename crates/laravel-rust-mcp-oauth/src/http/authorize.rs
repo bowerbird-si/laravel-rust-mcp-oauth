@@ -45,6 +45,8 @@ impl<U> Clone for PageSettings<U> {
 /// Data available to the namespaced approval view and to application overrides.
 #[derive(Serialize)]
 pub struct ApprovalView {
+    /// This application's name (`APP_NAME`), the service being connected to.
+    pub service_name: String,
     /// Display name, evidence and warnings for the selected client and callback.
     pub app: AppDisplay,
     /// The signed-in account, if any.
@@ -74,6 +76,10 @@ pub struct AppDisplay {
     pub host: String,
     /// Whether the selected callback points to a program on this computer.
     pub local: bool,
+    /// The name the client gave itself, cleaned, when it isn't verified.
+    pub claimed_name: Option<String>,
+    /// For a lookalike, the known or protected name it imitates.
+    pub imitates: Option<String>,
 }
 
 /// The view's client-verification label.
@@ -238,6 +244,7 @@ pub(super) async fn show<U: Authenticatable>(
         });
         let decide_url = pending_url(&config, &pending.id);
         let view = ApprovalView {
+            service_name: laravel::config().app.name.clone(),
             app: display_client(
                 &registry,
                 &settings.protected_names,
@@ -443,16 +450,23 @@ fn display_client(
         redirect_uri::host_for_display(selected)
     }
     .unwrap_or_else(|| "Local application".into());
-    let (name, verdict) = match verdict {
-        Verdict::Verified { name, .. } => (name, AppVerdict::Verified),
-        Verdict::Unreviewed { .. } => (host.clone(), AppVerdict::Unreviewed),
-        Verdict::Lookalike { .. } => (host.clone(), AppVerdict::Lookalike),
+    let claimed = client
+        .name
+        .as_deref()
+        .map(crate::protocol::names::clean)
+        .filter(|name| !name.is_empty());
+    let (name, verdict, claimed_name, imitates) = match verdict {
+        Verdict::Verified { name, .. } => (name, AppVerdict::Verified, None, None),
+        Verdict::Unreviewed { .. } => (host.clone(), AppVerdict::Unreviewed, claimed, None),
+        Verdict::Lookalike { of, .. } => (host.clone(), AppVerdict::Lookalike, claimed, Some(of)),
     };
     AppDisplay {
         name,
         verdict,
         host,
         local,
+        claimed_name,
+        imitates,
     }
 }
 
