@@ -1551,6 +1551,8 @@ async fn a_prune_sweep_stops_at_the_rows_that_existed_when_it_started() {
                         u32::MAX
                     };
                     if round < 20 {
+                        // ULIDs only order across milliseconds: make the newcomer strictly newer.
+                        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
                         let store = laravel::resolve::<Store>().await?;
                         let old = seconds(now(), -91 * 86_400);
                         let client = store
