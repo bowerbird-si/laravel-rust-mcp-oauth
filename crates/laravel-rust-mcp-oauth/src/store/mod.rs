@@ -1,0 +1,851 @@
+//! Writer-backed OAuth persistence and transactional credential claims.
+
+mod records;
+
+pub use records::{
+    Approval, Authorization, Client, ClientMetadata, Code, CodeExchange, Connection, Digest, Grant, Pending,
+    PendingDecision, Pruned, RefreshExchange, Token, TokenPair,
+};
+
+use std::collections::HashMap;
+
+use jiff::{SignedDuration, Timestamp};
+use laravel::auth::{Authenticatable, UserProvider};
+use laravel::db::{self, Builder, Expr, IntoExpr, Json, Values, any, col, exists, values};
+use laravel::event;
+
+use crate::config::McpOAuthConfig;
+use crate::error::Result;
+use crate::events::{GrantCreated, GrantRevoked, RefreshTokenReplayed, RevocationReason};
+
+const CLIENT: &str = "oauth_clients";
+const GRANT: &str = "grants";
+const PENDING: &str = "authorization_requests";
+const CODE: &str = "authorization_codes";
+const TOKEN: &str = "tokens";
+
+/// Writer-backed store for the five OAuth tables.
+///
+/// Run operations inside Laravel's application context, such as a request or `app.scope`.
+///
+/// ```
+/// use laravel_rust_mcp_oauth::{config::McpOAuthConfig, store::Store};
+///
+/// let store = Store::new(&McpOAuthConfig::default())?;
+/// # Ok::<(), laravel_rust_mcp_oauth::error::Error>(())
+/// ```
+#[derive(Clone)]
+pub struct Store {
+    prefix: String,
+    integer_user_ids: bool,
+}
+
+impl Store {
+    /// Build a store using the configured table prefix.
+    pub fn new(config: &McpOAuthConfig) -> Result<Self> {
+        config.validate_storage()?;
+        Ok(Self {
+            prefix: config.table_prefix.clone(),
+            integer_user_ids: false,
+        })
+    }
+
+    /// Use a signed integer `user_id` column in application-owned tables.
+    ///
+    /// The public store API still accepts the account ID in decimal text form.
+    #[must_use]
+    pub fn with_integer_user_ids(mut self) -> Self {
+        self.integer_user_ids = true;
+        self
+    }
+
+    fn user_id(&self, id: &str) -> laravel::Result<Expr> {
+        if self.integer_user_ids {
+            id.parse::<i64>()
+                .map(IntoExpr::into_expr)
+                .map_err(|_| laravel::Error::msg("the OAuth user ID must be a signed integer"))
+        } else {
+            Ok(id.into_expr())
+        }
+    }
+
+    fn name(&self, suffix: &str) -> String {
+        format!("{}{suffix}", self.prefix)
+    }
+
+    fn table(&self, suffix: &str) -> Builder {
+        db::table(self.name(suffix)).use_write_connection()
+    }
+
+    fn row(&self, suffix: &str, id: impl IntoExpr) -> Builder {
+        self.table(suffix).filter(col("id").eq(id))
+    }
+
+    /// Find a registration by its public client identifier.
+    pub async fn find_client(&self, client_id: &str) -> Result<Option<Client>> {
+        Ok(self
+            .table(CLIENT)
+            .filter(col("client_id").eq(client_id))
+            .first()
+            .await?)
+    }
+
+    /// Find a registration by its internal ID.
+    pub async fn client(&self, id: &str) -> Result<Option<Client>> {
+        Ok(self.row(CLIENT, id).first().await?)
+    }
+
+    /// Insert or refresh a CIMD client while retaining its internal ID.
+    pub async fn upsert_cimd_client(&self, client: &ClientMetadata, now: Timestamp) -> Result<Client> {
+        let row = client_values(client, "cimd", now)
+            .set("id", laravel::str::ulid().to_string())
+            .set("metadata_fetched_at", now);
+        Ok(db::transaction(async |_| {
+            self.table(CLIENT)
+                .upsert(
+                    row,
+                    ["client_id"],
+                    [
+                        "name",
+                        "client_uri",
+                        "logo_uri",
+                        "redirect_uris",
+                        "family",
+                        "metadata_fetched_at",
+                        "updated_at",
+                    ],
+                )
+                .await?;
+            self.table(CLIENT)
+                .filter(col("client_id").eq(client.client_id.as_str()))
+                .filter(col("registration").eq("cimd"))
+                .first()
+                .await?
+                .ok_or_else(|| {
+                    laravel::Error::msg("the OAuth client ID is already registered through another method")
+                })
+        })
+        .await?)
+    }
+
+    /// Insert a DCR registration. A duplicate public ID is a store error.
+    pub async fn insert_dcr_client(&self, client: &ClientMetadata, now: Timestamp) -> Result<String> {
+        let row = client_values(client, "dcr", now);
+        let id = laravel::str::ulid().to_string();
+        self.table(CLIENT).insert(row.set("id", id.as_str())).await?;
+        Ok(id)
+    }
+
+    /// Record registration usage when its previous timestamp is at least five minutes old.
+    pub async fn touch_client(&self, id: &str, now: Timestamp) -> Result<()> {
+        self.touch_usage(CLIENT, id, now).await?;
+        Ok(())
+    }
+
+    /// Create a grant or reuse the active grant for this account and client.
+    pub async fn create_or_reuse_grant(
+        &self,
+        user: &str,
+        client: &str,
+        family: &str,
+        scopes: &[String],
+        now: Timestamp,
+    ) -> Result<Grant> {
+        Ok(db::transaction(async |_| self.reuse_grant(user, client, family, scopes, now).await).await?)
+    }
+
+    async fn reuse_grant(
+        &self,
+        user: &str,
+        client: &str,
+        family: &str,
+        scopes: &[String],
+        now: Timestamp,
+    ) -> laravel::Result<Grant> {
+        let user_key = self.user_id(user)?;
+        // Serialize approvals of the same account/client pair without requiring an active-only index.
+        self.row(CLIENT, client).update(values! { id: col("id") }).await?;
+        if let Some(grant) = self
+            .table(GRANT)
+            .filter(col("user_id").eq(user_key.clone()))
+            .filter(col("mcp_oauth_client_id").eq(client))
+            .filter(col("revoked_at").is_null())
+            .order_by(col("id").asc())
+            .lock_for_update()
+            .first::<Grant>()
+            .await?
+        {
+            // Previous token rows must keep the original grant and its scope ceiling.
+            return Ok(grant);
+        }
+
+        let id = laravel::str::ulid().to_string();
+        self.table(GRANT)
+            .insert(values! {
+                id: id.as_str(),
+                mcp_oauth_client_id: client,
+                user_id: user_key,
+                scopes: Json(scopes),
+                family: family,
+                created_at: now,
+                updated_at: now,
+            })
+            .await?;
+        let grant = Grant {
+            id: id.clone(),
+            client_id: client.to_owned(),
+            user_id: user.to_owned(),
+            scopes: scopes.to_vec(),
+            family: family.to_owned(),
+            created_at: Some(now),
+            last_used_at: None,
+            revoked_at: None,
+        };
+        db::after_commit(move || event::dispatch(GrantCreated { grant_id: id })).await?;
+        Ok(grant)
+    }
+
+    /// Read an active grant from the writer.
+    pub async fn find_active_grant(&self, id: &str) -> Result<Option<Grant>> {
+        Ok(self.active_grant(id).first().await?)
+    }
+
+    fn active_grant(&self, id: &str) -> Builder {
+        self.row(GRANT, id).filter(col("revoked_at").is_null())
+    }
+
+    /// Resolve a user on the default database writer using the application's provider.
+    ///
+    /// Any default-connection queries in `find` join the writer transaction. Providers that use
+    /// another connection must themselves read from that connection's writer.
+    pub async fn find_user<P: UserProvider>(
+        &self,
+        provider: &P,
+        id: &<P::User as Authenticatable>::Id,
+    ) -> Result<Option<P::User>> {
+        Ok(db::transaction(async |_| provider.find(id).await).await?)
+    }
+
+    /// List an account's current and recently revoked connections.
+    pub async fn connections(&self, user: &str) -> Result<Vec<Connection>> {
+        let grants = self
+            .table(GRANT)
+            .filter(col("user_id").eq(self.user_id(user)?))
+            .order_by(col("id").desc())
+            .get::<Grant>()
+            .await?;
+        let client_ids = grants.iter().map(|grant| grant.client_id.as_str());
+        let clients = self
+            .table(CLIENT)
+            .filter(col("id").is_in(client_ids))
+            .get::<Client>()
+            .await?;
+        let clients = clients
+            .into_iter()
+            .map(|client| (client.id.clone(), client))
+            .collect::<HashMap<_, _>>();
+        Ok(grants
+            .into_iter()
+            .filter_map(|grant| {
+                let client = clients.get(&grant.client_id)?.clone();
+                Some(Connection { grant, client })
+            })
+            .collect())
+    }
+
+    /// Revoke one grant belonging to this account and every token it issued.
+    pub async fn revoke(
+        &self,
+        id: &str,
+        user: &str,
+        reason: RevocationReason,
+        now: Timestamp,
+    ) -> Result<bool> {
+        let filter = self
+            .active_grant(id)
+            .filter(col("user_id").eq(self.user_id(user)?));
+        Ok(db::transaction(async |_| self.revoke_one(filter, id, reason, now).await).await?)
+    }
+
+    /// Revoke all active grants and tokens for this account.
+    pub async fn revoke_all(&self, user: &str, reason: RevocationReason, now: Timestamp) -> Result<u64> {
+        let query = self
+            .table(GRANT)
+            .filter(col("user_id").eq(self.user_id(user)?))
+            .filter(col("revoked_at").is_null());
+        Ok(db::transaction(async |_| {
+            query.update(values! { id: col("id") }).await?;
+            let ids = query.select(["id"]).lock_for_update().get::<String>().await?;
+            let mut count = 0;
+            for id in ids {
+                count += u64::from(self.revoke_one(self.active_grant(&id), &id, reason, now).await?);
+            }
+            Ok(count)
+        })
+        .await?)
+    }
+
+    /// Revoke the grant behind a token, as required by the revocation endpoint.
+    pub async fn revoke_token_grant(
+        &self,
+        token: &Token,
+        reason: RevocationReason,
+        now: Timestamp,
+    ) -> Result<bool> {
+        let id = token.grant_id.as_str();
+        Ok(db::transaction(async |_| self.revoke_one(self.active_grant(id), id, reason, now).await).await?)
+    }
+
+    async fn revoke_one(
+        &self,
+        query: Builder,
+        id: &str,
+        reason: RevocationReason,
+        now: Timestamp,
+    ) -> laravel::Result<bool> {
+        if query.update(values! { revoked_at: now, updated_at: now }).await? == 0 {
+            return Ok(false);
+        }
+        self.revoke_matching(self.table(TOKEN).filter(col("mcp_grant_id").eq(id)), now)
+            .await?;
+        let grant_id = id.to_owned();
+        db::after_commit(move || event::dispatch(GrantRevoked { grant_id, reason })).await?;
+        Ok(true)
+    }
+
+    async fn revoke_matching(&self, query: Builder, now: Timestamp) -> laravel::Result<u64> {
+        query
+            .filter(col("revoked_at").is_null())
+            .update(values! { revoked_at: now, updated_at: now })
+            .await
+    }
+
+    /// Insert a pending request and generate its unpredictable 128-bit approval ID.
+    pub async fn insert_pending(
+        &self,
+        client: &str,
+        authorization: &Authorization,
+        state: Option<&str>,
+        expires_at: Timestamp,
+        now: Timestamp,
+    ) -> Result<String> {
+        let id = laravel::str::Ulid::from(rand::random::<u128>()).to_string();
+        self.table(PENDING)
+            .insert(
+                authorization_values(authorization)
+                    .set("id", id.as_str())
+                    .set("mcp_oauth_client_id", client)
+                    .set("state", state)
+                    .set("expires_at", expires_at)
+                    .set("created_at", now)
+                    .set("updated_at", now),
+            )
+            .await?;
+        Ok(id)
+    }
+
+    /// Read an unexpired pending request by its browser approval ID.
+    pub async fn find_live_pending(&self, id: &str, now: Timestamp) -> Result<Option<Pending>> {
+        Ok(self
+            .row(PENDING, id)
+            .filter(col("expires_at").gt(now))
+            .first()
+            .await?)
+    }
+
+    /// Claim a pending approval and either record denial or issue its grant and code.
+    ///
+    /// An error from `decide` rolls back the claim. Returning `Ok(None)` consumes the request
+    /// as a denial. The pending record passed to the decision has its expiry set to the claim time.
+    pub async fn decide_pending(
+        &self,
+        id: &str,
+        now: Timestamp,
+        decide: impl FnOnce(&Pending) -> laravel::Result<Option<Approval>>,
+    ) -> Result<Option<PendingDecision>> {
+        Ok(db::transaction(async |_| {
+            let row = self.row(PENDING, id);
+            if row
+                .clone()
+                .filter(col("expires_at").gt(now))
+                .update(values! { expires_at: now })
+                .await?
+                == 0
+            {
+                return Ok(None);
+            }
+            let pending = row
+                .first::<Pending>()
+                .await?
+                .ok_or_else(|| laravel::Error::msg("the claimed OAuth approval disappeared"))?;
+            let approved = if let Some(approval) = decide(&pending)? {
+                let grant = self
+                    .reuse_grant(
+                        &approval.user_id,
+                        &pending.client_id,
+                        &approval.family,
+                        &pending.authorization.scopes,
+                        now,
+                    )
+                    .await?;
+                let id = self
+                    .insert_code_row(
+                        &grant.id,
+                        &approval.code_hash,
+                        &pending.authorization,
+                        approval.expires_at,
+                        now,
+                    )
+                    .await?;
+                Some((grant, id))
+            } else {
+                None
+            };
+            row.delete().await?;
+            Ok(Some(PendingDecision { pending, approved }))
+        })
+        .await?)
+    }
+
+    /// Insert a hashed code for an existing grant.
+    pub async fn insert_code(
+        &self,
+        grant: &str,
+        hash: &Digest,
+        authorization: &Authorization,
+        expires_at: Timestamp,
+        now: Timestamp,
+    ) -> Result<i64> {
+        Ok(self
+            .insert_code_row(grant, hash, authorization, expires_at, now)
+            .await?)
+    }
+
+    async fn insert_code_row(
+        &self,
+        grant: &str,
+        hash: &Digest,
+        authorization: &Authorization,
+        expires_at: Timestamp,
+        now: Timestamp,
+    ) -> laravel::Result<i64> {
+        self.table(CODE)
+            .insert_get_id(
+                authorization_values(authorization)
+                    .set("mcp_grant_id", grant)
+                    .set("code_hash", hash.as_str())
+                    .set("expires_at", expires_at)
+                    .set("created_at", now)
+                    .set("updated_at", now),
+                "id",
+            )
+            .await
+    }
+
+    /// Read a code by row ID, for as long as it is retained.
+    pub async fn code(&self, id: i64) -> Result<Option<Code>> {
+        Ok(self.row(CODE, id).first().await?)
+    }
+
+    /// Spend the code by digest and issue a pair in the same transaction.
+    ///
+    /// The callback validates client, redirect, verifier and resource against the claimed code
+    /// and active grant. Returning `None` commits a spent code. A second attempt revokes the
+    /// previously issued tokens.
+    pub async fn exchange_code(
+        &self,
+        hash: &Digest,
+        now: Timestamp,
+        issue: impl FnOnce(&Code, &Grant) -> Option<TokenPair>,
+    ) -> Result<CodeExchange> {
+        Ok(db::transaction(async |_| {
+            let row = self.table(CODE).filter(col("code_hash").eq(hash.as_str()));
+            let won = row
+                .clone()
+                .filter(col("used_at").is_null())
+                .update(values! { used_at: now, updated_at: now })
+                .await?
+                == 1;
+            let Some(code) = row.lock_for_update().first::<Code>().await? else {
+                return Ok(CodeExchange::Missing);
+            };
+            let grant = self.lock_active_grant(&code.grant_id).await?;
+            if !won {
+                self.revoke_code_token_rows(code.id, now).await?;
+                return Ok(CodeExchange::Replayed);
+            }
+            let pair = grant
+                .filter(|_| code.expires_at > now)
+                .and_then(|grant| issue(&code, &grant));
+            match pair {
+                Some(pair) => Ok(CodeExchange::Issued(
+                    self.insert_token_row(&code.grant_id, Some(code.id), &pair, now)
+                        .await?,
+                )),
+                None => Ok(CodeExchange::Rejected),
+            }
+        })
+        .await?)
+    }
+
+    /// Revoke all token rows linked to this code.
+    pub async fn revoke_code_tokens(&self, code: i64, now: Timestamp) -> Result<u64> {
+        Ok(db::transaction(async |_| {
+            let row = self.row(CODE, code);
+            row.update(values! { id: col("id") }).await?;
+            let Some(code) = row.lock_for_update().first::<Code>().await? else {
+                return Ok(0);
+            };
+            self.lock_active_grant(&code.grant_id).await?;
+            self.revoke_code_token_rows(code.id, now).await
+        })
+        .await?)
+    }
+
+    async fn revoke_code_token_rows(&self, code: i64, now: Timestamp) -> laravel::Result<u64> {
+        self.revoke_matching(
+            self.table(TOKEN)
+                .filter(col("mcp_authorization_code_id").eq(code)),
+            now,
+        )
+        .await
+    }
+
+    /// Insert a hashed pair if the grant is active.
+    pub async fn insert_pair(
+        &self,
+        grant: &str,
+        code: Option<i64>,
+        pair: &TokenPair,
+        now: Timestamp,
+    ) -> Result<Option<i64>> {
+        Ok(db::transaction(async |_| {
+            if self.lock_active_grant(grant).await?.is_none() {
+                return Ok(None);
+            }
+            self.insert_token_row(grant, code, pair, now).await.map(Some)
+        })
+        .await?)
+    }
+
+    async fn insert_token_row(
+        &self,
+        grant: &str,
+        code: Option<i64>,
+        pair: &TokenPair,
+        now: Timestamp,
+    ) -> laravel::Result<i64> {
+        let (refresh, expiry) = pair.refresh.as_ref().map_or((None, None), |(hash, expiry)| {
+            (Some(hash.as_str()), Some(*expiry))
+        });
+        self.table(TOKEN)
+            .insert_get_id(
+                values! {
+                    mcp_grant_id: grant,
+                    mcp_authorization_code_id: code,
+                    access_hash: pair.access_hash.as_str(),
+                    access_expires_at: pair.access_expires_at,
+                    refresh_hash: refresh,
+                    refresh_expires_at: expiry,
+                    created_at: now,
+                    updated_at: now,
+                },
+                "id",
+            )
+            .await
+    }
+
+    async fn lock_active_grant(&self, id: &str) -> laravel::Result<Option<Grant>> {
+        let query = self.active_grant(id);
+        query.update(values! { id: col("id") }).await?;
+        query.lock_for_update().first().await
+    }
+
+    /// Read a token by its access digest on the writer. Check its expiry and revocation before use.
+    pub async fn find_access(&self, digest: &Digest) -> Result<Option<Token>> {
+        Ok(self
+            .table(TOKEN)
+            .filter(col("access_hash").eq(digest.as_str()))
+            .first()
+            .await?)
+    }
+
+    /// Read a token by its refresh digest on the writer, including rotated and revoked rows.
+    pub async fn find_refresh(&self, digest: &Digest) -> Result<Option<Token>> {
+        Ok(self
+            .table(TOKEN)
+            .filter(col("refresh_hash").eq(digest.as_str()))
+            .first()
+            .await?)
+    }
+
+    /// Rotate a refresh token from a caller's observed state and persist its successor atomically.
+    ///
+    /// The callback validates client, resource, and scopes before the store changes a token.
+    /// A retry based on a fresh observation may replace an unused successor inside the grace
+    /// window. A competing call based on the same observation gets `Contended`.
+    pub async fn rotate_refresh(
+        &self,
+        observed: &Token,
+        now: Timestamp,
+        grace_seconds: u32,
+        issue: impl FnOnce(&Token, &Grant) -> Option<TokenPair>,
+    ) -> Result<RefreshExchange> {
+        Ok(db::transaction(async |_| {
+            let Some(grant) = self.lock_active_grant(&observed.grant_id).await? else {
+                return Ok(RefreshExchange::Rejected);
+            };
+            let row = self.row(TOKEN, observed.id);
+            let Some(token) = row.clone().lock_for_update().first::<Token>().await? else {
+                return Ok(RefreshExchange::Rejected);
+            };
+            if token.rotated_at != observed.rotated_at || token.replaced_by_id != observed.replaced_by_id {
+                return Ok(RefreshExchange::Contended);
+            }
+            if token.refresh_expires_at.is_none_or(|expires| expires <= now) {
+                return Ok(RefreshExchange::Rejected);
+            }
+            let Some(pair) = issue(&token, &grant) else {
+                return Ok(RefreshExchange::Rejected);
+            };
+
+            if let Some(rotated) = token.rotated_at {
+                let grace = SignedDuration::from_secs(grace_seconds.into());
+                let within_grace = rotated > now.saturating_sub(grace).unwrap_or(Timestamp::MIN);
+                if !within_grace || !self.revoke_successor(&token, now).await? {
+                    return self.replay(&token, now).await;
+                }
+            } else if token.revoked_at.is_some() {
+                return self.replay(&token, now).await;
+            } else {
+                let won = row
+                    .clone()
+                    .filter(col("rotated_at").is_null())
+                    .filter(col("revoked_at").is_null())
+                    .update(values! { rotated_at: now, revoked_at: now })
+                    .await?;
+                if won == 0 {
+                    return Ok(RefreshExchange::Contended);
+                }
+            }
+
+            let id = self
+                .insert_token_row(&grant.id, token.code_id, &pair, now)
+                .await?;
+            row.update(values! { replaced_by_id: id, updated_at: now })
+                .await?;
+            Ok(RefreshExchange::Issued(id))
+        })
+        .await?)
+    }
+
+    async fn revoke_successor(&self, token: &Token, now: Timestamp) -> laravel::Result<bool> {
+        let Some(id) = token.replaced_by_id else {
+            return Ok(false);
+        };
+        // updated_at equals created_at until first access use. This retains the shared schema.
+        let query = self
+            .row(TOKEN, id)
+            .filter(col("mcp_grant_id").eq(token.grant_id.as_str()))
+            .filter(col("rotated_at").is_null())
+            .filter(any([
+                col("updated_at").is_null(),
+                col("updated_at").eq(col("created_at")),
+            ]));
+        Ok(self.revoke_matching(query, now).await? == 1)
+    }
+
+    async fn replay(&self, token: &Token, now: Timestamp) -> laravel::Result<RefreshExchange> {
+        self.revoke_one(
+            self.active_grant(&token.grant_id),
+            &token.grant_id,
+            RevocationReason::Replay,
+            now,
+        )
+        .await?;
+        let event = RefreshTokenReplayed {
+            grant_id: token.grant_id.clone(),
+            token_id: token.id,
+        };
+        db::after_commit(move || event::dispatch(event)).await?;
+        Ok(RefreshExchange::Replayed)
+    }
+
+    /// Record successful access on the token, grant, and client at most once per five minutes.
+    ///
+    /// Returns false if the grant or token became unavailable. The first use marks the
+    /// successor as used even when it occurs in the same second as issuance.
+    pub async fn touch_access(&self, token: &Token, now: Timestamp) -> Result<bool> {
+        let cutoff = usage_cutoff(now);
+        if token.updated_at != token.created_at && token.updated_at.is_some_and(|last| last > cutoff) {
+            return Ok(self
+                .active_access(token.id, now)
+                .filter(exists(self.active_grant(&token.grant_id)))
+                .exists()
+                .await?);
+        }
+        let client = db::transaction(async |_| {
+            let Some(grant) = self.lock_active_grant(&token.grant_id).await? else {
+                return Ok(None);
+            };
+            let query = self.active_access(token.id, now);
+            let Some(current) = query.clone().lock_for_update().first::<Token>().await? else {
+                return Ok(None);
+            };
+            let first = current.updated_at.is_none() || current.updated_at == current.created_at;
+            if first || current.updated_at.is_some_and(|last| last <= cutoff) {
+                let mark = current.created_at.map_or(now, |created| {
+                    now.max(
+                        created
+                            .saturating_add(SignedDuration::from_secs(1))
+                            .unwrap_or(Timestamp::MAX),
+                    )
+                });
+                query.update(values! { updated_at: mark }).await?;
+            }
+            self.touch_usage(GRANT, &grant.id, now).await?;
+            Ok(Some(grant.client_id))
+        })
+        .await?;
+        let Some(client) = client else {
+            return Ok(false);
+        };
+        // Approvals lock the client before the grant, so update the client after releasing the grant.
+        self.touch_usage(CLIENT, &client, now).await?;
+        Ok(true)
+    }
+
+    fn active_access(&self, id: i64, now: Timestamp) -> Builder {
+        self.row(TOKEN, id)
+            .filter(col("revoked_at").is_null())
+            .filter(col("access_expires_at").gt(now))
+    }
+
+    async fn touch_usage(&self, suffix: &str, id: &str, now: Timestamp) -> laravel::Result<()> {
+        self.row(suffix, id)
+            .filter(any([
+                col("last_used_at").is_null(),
+                col("last_used_at").le(usage_cutoff(now)),
+            ]))
+            .update(values! { last_used_at: now, updated_at: now })
+            .await?;
+        Ok(())
+    }
+
+    /// List clients with their total grant counts for the administration command.
+    pub async fn client_counts(&self) -> Result<Vec<(Client, u64)>> {
+        let mut entries = Vec::new();
+        for client in self
+            .table(CLIENT)
+            .order_by(col("client_id").asc())
+            .get::<Client>()
+            .await?
+        {
+            let count = self
+                .table(GRANT)
+                .filter(col("mcp_oauth_client_id").eq(client.id.as_str()))
+                .count()
+                .await?;
+            entries.push((client, count));
+        }
+        Ok(entries)
+    }
+
+    /// Prune expired requests and codes, stale tokens and grants, and unused DCR registrations.
+    pub async fn prune(&self, now: Timestamp, retention_days: u32) -> Result<Pruned> {
+        let cutoff = days_before(now, 30);
+        Ok(db::transaction_with_attempts(3, async |_| {
+            let pending = self
+                .table(PENDING)
+                .filter(col("expires_at").le(now))
+                .delete()
+                .await?;
+            let codes = self
+                .table(CODE)
+                .filter(col("expires_at").le(now))
+                .delete()
+                .await?;
+            let tokens = self
+                .table(TOKEN)
+                .filter(col("access_expires_at").le(cutoff))
+                .filter(any([
+                    col("refresh_expires_at").is_null(),
+                    col("refresh_expires_at").le(cutoff),
+                ]))
+                .delete()
+                .await?;
+            let grant_query = self
+                .table(GRANT)
+                .filter(col("revoked_at").le(days_before(now, retention_days)));
+            grant_query.update(values! { id: col("id") }).await?;
+            let ids = grant_query
+                .clone()
+                .select(["id"])
+                .lock_for_update()
+                .get::<String>()
+                .await?;
+            let grants = grant_query.delete().await?;
+            for grant_id in ids {
+                db::after_commit(move || {
+                    event::dispatch(GrantRevoked {
+                        grant_id,
+                        reason: RevocationReason::Prune,
+                    })
+                })
+                .await?;
+            }
+            let client_id = format!("{}.id", self.name(CLIENT));
+            let grants_for_client = self
+                .table(GRANT)
+                .filter(col("mcp_oauth_client_id").eq(col(client_id)));
+            let clients = self
+                .table(CLIENT)
+                .filter(col("registration").eq("dcr"))
+                .filter(col("created_at").le(cutoff))
+                .filter(!exists(grants_for_client))
+                .delete()
+                .await?;
+            Ok(Pruned {
+                pending,
+                codes,
+                tokens,
+                grants,
+                clients,
+            })
+        })
+        .await?)
+    }
+}
+
+fn usage_cutoff(now: Timestamp) -> Timestamp {
+    now.saturating_sub(SignedDuration::from_secs(300))
+        .unwrap_or(Timestamp::MIN)
+}
+
+fn days_before(now: Timestamp, days: u32) -> Timestamp {
+    now.saturating_sub(SignedDuration::from_secs(i64::from(days) * 86_400))
+        .unwrap_or(Timestamp::MIN)
+}
+
+fn client_values(client: &ClientMetadata, registration: &str, now: Timestamp) -> Values {
+    values! {
+        client_id: client.client_id.as_str(),
+        registration: registration,
+        name: client.name.as_deref(),
+        client_uri: client.client_uri.as_deref(),
+        logo_uri: client.logo_uri.as_deref(),
+        redirect_uris: Json(&client.redirect_uris),
+        family: client.family.as_str(),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn authorization_values(authorization: &Authorization) -> Values {
+    values! {
+        redirect_uri: authorization.redirect_uri.as_str(),
+        code_challenge: authorization.code_challenge.as_str(),
+        resource: authorization.resource.as_deref(),
+        scopes: Json(&authorization.scopes),
+    }
+}

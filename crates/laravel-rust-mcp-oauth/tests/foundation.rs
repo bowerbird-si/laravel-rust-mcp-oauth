@@ -1,0 +1,732 @@
+//! SQLite integration tests of the Laravel OAuth foundation.
+#![cfg(feature = "dev-foundation")]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::future::Future;
+use std::sync::Arc;
+
+use jiff::{SignedDuration, Timestamp};
+use laravel::auth::{Authenticatable, UserProvider};
+use laravel::config::{
+    Env,
+    app::{App, Environment},
+};
+use laravel::db::{self, col, values};
+use laravel::event;
+use laravel::hash::PasswordHash;
+use laravel::testing::MakesConsoleRequests;
+use laravel::{Application, foundation::ApplicationBuilder};
+use laravel_rust_mcp_oauth::config::McpOAuthConfig;
+use laravel_rust_mcp_oauth::events::{GrantCreated, GrantRevoked, RefreshTokenReplayed, RevocationReason};
+use laravel_rust_mcp_oauth::provider::McpOAuthServiceProvider;
+use laravel_rust_mcp_oauth::store::{
+    Approval, Authorization, ClientMetadata, CodeExchange, Digest, RefreshExchange, Store, TokenPair,
+};
+
+#[derive(Clone)]
+struct User;
+
+impl Authenticatable for User {
+    type Id = String;
+
+    fn auth_id(&self) -> String {
+        "an-account".to_owned()
+    }
+    fn auth_password(&self) -> Option<&PasswordHash> {
+        None
+    }
+    fn remember_token(&self) -> Option<&str> {
+        None
+    }
+}
+
+struct Users;
+
+impl UserProvider for Users {
+    type User = User;
+
+    async fn find(&self, _: &String) -> laravel::Result<Option<User>> {
+        Ok(None)
+    }
+    async fn find_for_login(&self, _: &str) -> laravel::Result<Option<User>> {
+        Ok(None)
+    }
+    async fn update_password(&self, _: &User, _: &PasswordHash) -> laravel::Result<()> {
+        Ok(())
+    }
+    async fn update_remember_token(&self, _: &User, _: &str) -> laravel::Result<()> {
+        Ok(())
+    }
+}
+
+fn builder() -> ApplicationBuilder {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("DATABASE_URL", "sqlite::memory:")
+        .with_providers(|providers| {
+            providers.add(McpOAuthServiceProvider::<Users>::new());
+        })
+}
+
+fn application() -> Application {
+    builder().refresh_database().create()
+}
+
+fn now() -> Timestamp {
+    "2026-12-04T12:00:00Z".parse().unwrap()
+}
+
+fn seconds(base: Timestamp, seconds: i64) -> Timestamp {
+    base.saturating_add(SignedDuration::from_secs(seconds)).unwrap()
+}
+
+fn digest(index: u64) -> Digest {
+    Digest::from_hex(format!("{index:064x}")).unwrap()
+}
+
+fn authorization() -> Authorization {
+    Authorization {
+        redirect_uri: "https://client.example/callback".into(),
+        code_challenge: "challenge".into(),
+        resource: Some("https://app.example/mcp".into()),
+        scopes: vec!["mcp".into()],
+    }
+}
+
+fn client(id: &str) -> ClientMetadata {
+    ClientMetadata {
+        client_id: id.into(),
+        name: Some("Example".into()),
+        client_uri: None,
+        logo_uri: None,
+        redirect_uris: vec![authorization().redirect_uri],
+        family: "example".into(),
+    }
+}
+
+fn pair(index: u64, now: Timestamp) -> TokenPair {
+    TokenPair {
+        access_hash: digest(index),
+        access_expires_at: seconds(now, 3600),
+        refresh: Some((digest(index + 1), seconds(now, 86_400))),
+    }
+}
+
+#[laravel::test(app = application)]
+async fn bundled_migrations_create_the_five_tables_and_commands_run(app: Application) {
+    for name in [
+        "oauth_clients",
+        "grants",
+        "authorization_requests",
+        "authorization_codes",
+        "tokens",
+    ] {
+        assert!(
+            db::default_connection()
+                .unwrap()
+                .schema()
+                .has_table(format!("mcp_{name}"))
+                .await
+                .unwrap()
+        );
+    }
+    app.command("mcp-oauth:clients")
+        .await
+        .assert_successful()
+        .assert_output_contains("Registration");
+    app.command("mcp-oauth:prune")
+        .await
+        .assert_successful()
+        .assert_output_contains("Removed 0 pending requests");
+    app.command("schedule:list")
+        .await
+        .assert_successful()
+        .assert_output_contains("mcp-oauth:prune");
+}
+
+#[tokio::test]
+async fn a_custom_prefix_changes_migrations_and_queries() {
+    let app = builder()
+        .with_env("MCP_OAUTH_TABLE_PREFIX", "shared_")
+        .refresh_database()
+        .create();
+    let result = app
+        .scope(async || {
+            let store = laravel::resolve::<Store>().await.unwrap();
+            store
+                .insert_dcr_client(&client("mcp_c_custom"), now())
+                .await
+                .unwrap();
+            assert!(store.find_client("mcp_c_custom").await.unwrap().is_some());
+            db::default_connection()
+                .unwrap()
+                .schema()
+                .has_table("mcp_oauth_clients")
+                .await
+                .unwrap()
+        })
+        .await;
+    assert!(!result);
+}
+
+#[tokio::test]
+async fn migrations_and_scheduling_can_be_disabled_independently_of_commands() {
+    let app = builder()
+        .with_env("MCP_OAUTH_MIGRATIONS", "false")
+        .with_env("MCP_OAUTH_SCHEDULE_PRUNE", "false")
+        .refresh_database()
+        .create();
+    let table_exists = app
+        .scope(async || {
+            db::default_connection()
+                .unwrap()
+                .schema()
+                .has_table("mcp_grants")
+                .await
+                .unwrap()
+        })
+        .await;
+    assert!(!table_exists);
+    app.command("mcp-oauth:prune --help").await.assert_successful();
+    app.command("mcp-oauth:clients --help").await.assert_successful();
+    app.command("schedule:list")
+        .await
+        .assert_successful()
+        .assert_output_missing("mcp-oauth:prune");
+}
+
+#[test]
+fn config_reads_defaults_and_overrides_and_rejects_invalid_values() {
+    let mut env = Env::default();
+    let settings = McpOAuthConfig::from_env(&env);
+    assert_eq!(settings.resource_path, "/mcp");
+    assert_eq!(settings.route_prefix, "/oauth");
+    assert_eq!(settings.scopes, ["mcp"]);
+    assert_eq!(settings.retention_days, 90);
+    assert_eq!(settings.metadata_max_stale_hours, 168);
+    assert!(
+        settings.dynamic_registration
+            && settings.client_metadata_documents
+            && settings.migrations
+            && settings.schedule_prune
+    );
+    assert!(!settings.unauthorized_message.is_empty());
+
+    env.set(vec![
+        ("MCP_OAUTH_SCOPES".into(), "mcp  read\twrite".into()),
+        ("MCP_OAUTH_RETENTION_DAYS".into(), "50".into()),
+        ("APP_URL".into(), "https://app.example".into()),
+    ]);
+    let mut settings = McpOAuthConfig::from_env(&env);
+    let mut app = App::from_env(&env);
+    assert_eq!(settings.scopes, ["mcp", "read", "write"]);
+    assert_eq!(settings.retention_days, 50);
+    assert!(settings.validate(&app).is_ok());
+    app.url = "http://app.example".into();
+    assert!(settings.validate(&app).is_err());
+    app.env = Environment::Testing;
+    assert!(settings.validate(&app).is_ok());
+    settings.access_token_ttl_seconds = 0;
+    assert!(settings.validate(&app).is_err());
+    settings.access_token_ttl_seconds = 3600;
+    settings.table_prefix = "unsafe;".into();
+    assert!(settings.validate(&app).is_err());
+}
+
+#[tokio::test]
+async fn a_non_https_production_url_stops_boot() {
+    let app = builder()
+        .with_env("APP_ENV", "production")
+        .with_env("APP_URL", "http://app.example")
+        .create();
+    assert!(app.boot().await.unwrap_err().to_string().contains("APP_URL"));
+}
+
+#[laravel::test(app = application)]
+async fn cimd_upsert_retains_its_id_and_does_not_replace_a_dcr_registration() {
+    let store = laravel::resolve::<Store>().await.unwrap();
+    let mut metadata = client("https://client.example/id.json");
+    let registered = store.upsert_cimd_client(&metadata, now()).await.unwrap();
+    metadata.name = Some("Changed".into());
+    let updated = store
+        .upsert_cimd_client(&metadata, seconds(now(), 300))
+        .await
+        .unwrap();
+    assert_eq!(registered.id, updated.id);
+    assert_eq!(updated.name.as_deref(), Some("Changed"));
+    assert_eq!(updated.metadata_fetched_at, Some(seconds(now(), 300)));
+
+    let dcr = client("mcp_c_dcr");
+    store.insert_dcr_client(&dcr, now()).await.unwrap();
+    assert!(store.upsert_cimd_client(&dcr, now()).await.is_err());
+    assert_eq!(
+        store
+            .find_client(&dcr.client_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .registration,
+        "dcr"
+    );
+}
+
+#[laravel::test(app = application)]
+async fn grant_reuse_and_revoke_all_apply_to_integer_and_string_account_ids() {
+    let store = laravel::resolve::<Store>().await.unwrap();
+    let events = event::fake();
+    let first = store
+        .insert_dcr_client(&client("mcp_c_one"), now())
+        .await
+        .unwrap();
+    let second = store
+        .insert_dcr_client(&client("mcp_c_two"), now())
+        .await
+        .unwrap();
+    let one = store
+        .create_or_reuse_grant("42", &first, "example", &authorization().scopes, now())
+        .await
+        .unwrap();
+    let reused = store
+        .create_or_reuse_grant("42", &first, "example", &[], now())
+        .await
+        .unwrap();
+    assert_eq!(one.id, reused.id);
+    assert_eq!(reused.scopes, ["mcp"]);
+    store
+        .create_or_reuse_grant("42", &second, "example", &[], now())
+        .await
+        .unwrap();
+    let other = store
+        .create_or_reuse_grant(
+            "a6f3a5b1-abf6-4b9b-aa40-aae5c70a5bb8",
+            &first,
+            "example",
+            &[],
+            now(),
+        )
+        .await
+        .unwrap();
+    store
+        .insert_pair(&one.id, None, &pair(10, now()), now())
+        .await
+        .unwrap();
+    assert_eq!(store.connections("42").await.unwrap().len(), 2);
+
+    assert!(
+        !store
+            .revoke(&one.id, "different-account", RevocationReason::User, now())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .revoke_all("42", RevocationReason::Application, now())
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        store
+            .revoke_all("42", RevocationReason::Application, now())
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(store.find_active_grant(&other.id).await.unwrap().is_some());
+    assert!(
+        store
+            .find_access(&digest(10))
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_some()
+    );
+    assert_eq!(events.dispatched::<GrantCreated>().len(), 3);
+    assert_eq!(events.dispatched::<GrantRevoked>().len(), 2);
+}
+
+#[laravel::test(app = application)]
+async fn rollback_preserves_the_pending_request_and_discards_the_grant_event() {
+    let store = laravel::resolve::<Store>().await.unwrap();
+    let events = event::fake();
+    let client = store
+        .insert_dcr_client(&client("mcp_c_rollback"), now())
+        .await
+        .unwrap();
+    let pending = store
+        .insert_pending(&client, &authorization(), None, seconds(now(), 600), now())
+        .await
+        .unwrap();
+
+    let result: laravel::Result<()> = db::transaction(async |_| {
+        store
+            .decide_pending(&pending, now(), |_| {
+                Ok(Some(Approval {
+                    user_id: "42".into(),
+                    family: "example".into(),
+                    code_hash: digest(1),
+                    expires_at: seconds(now(), 300),
+                }))
+            })
+            .await
+            .map_err(|error| laravel::Error::msg(error.to_string()))?;
+        assert!(events.dispatched::<GrantCreated>().is_empty());
+        Err(laravel::Error::msg("roll back"))
+    })
+    .await;
+    assert!(result.is_err());
+    assert!(store.find_live_pending(&pending, now()).await.unwrap().is_some());
+    assert!(store.connections("42").await.unwrap().is_empty());
+    assert!(events.dispatched::<GrantCreated>().is_empty());
+}
+
+async fn race<T: Send + 'static, F: Future<Output = T> + Send + 'static>(
+    attempt: impl Fn(u64) -> F,
+) -> (T, T) {
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let launch = |future: F| {
+        let barrier = barrier.clone();
+        tokio::spawn(async move {
+            barrier.wait().await;
+            future.await
+        })
+    };
+    let first = launch(attempt(10));
+    let second = launch(attempt(20));
+    (first.await.unwrap(), second.await.unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_claims_have_one_winner_on_distinct_sqlite_connections() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = format!(
+        "sqlite://{}?mode=rwc&journal_mode=wal",
+        directory.path().join("oauth.sqlite").display()
+    );
+    // Unlike refresh_database, an ordinary migrated file database does not pin the test to one connection.
+    let app = builder().with_env("DATABASE_URL", database).create();
+    app.command("migrate --force").await.assert_successful();
+
+    let pending = app
+        .scope(async || {
+            let store = laravel::resolve::<Store>().await.unwrap();
+            let client = store
+                .insert_dcr_client(&client("mcp_c_parallel"), now())
+                .await
+                .unwrap();
+            store
+                .insert_pending(&client, &authorization(), None, seconds(now(), 300), now())
+                .await
+                .unwrap()
+        })
+        .await;
+
+    let (a, b) = race(|index| {
+        let app = app.clone();
+        let pending = pending.clone();
+        async move {
+            app.scope(async || {
+                let store = laravel::resolve::<Store>().await.unwrap();
+                store
+                    .decide_pending(&pending, now(), |_| {
+                        Ok(Some(Approval {
+                            user_id: "42".into(),
+                            family: "example".into(),
+                            code_hash: digest(index),
+                            expires_at: seconds(now(), 300),
+                        }))
+                    })
+                    .await
+                    .unwrap()
+                    .map(|decision| (index, decision.approved.unwrap().0.id))
+            })
+            .await
+        }
+    })
+    .await;
+    assert_ne!(a.is_some(), b.is_some());
+    let (code_hash, grant) = a.or(b).unwrap();
+
+    let (a, b) = race(|index| {
+        let app = app.clone();
+        async move {
+            app.scope(async || {
+                let store = laravel::resolve::<Store>().await.unwrap();
+                let result = store
+                    .exchange_code(&digest(code_hash), now(), |_, _| Some(pair(index + 10, now())))
+                    .await
+                    .unwrap();
+                (index + 10, result)
+            })
+            .await
+        }
+    })
+    .await;
+    let issued_access = match (a, b) {
+        ((key, CodeExchange::Issued(_)), (_, CodeExchange::Replayed))
+        | ((_, CodeExchange::Replayed), (key, CodeExchange::Issued(_))) => key,
+        _ => panic!("a code exchange must issue once and replay once"),
+    };
+
+    let observed = app
+        .scope(async || {
+            let store = laravel::resolve::<Store>().await.unwrap();
+            assert!(
+                store
+                    .find_access(&digest(issued_access))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .revoked_at
+                    .is_some()
+            );
+            store
+                .insert_pair(&grant, None, &pair(100, now()), now())
+                .await
+                .unwrap()
+                .unwrap();
+            store.find_refresh(&digest(101)).await.unwrap().unwrap()
+        })
+        .await;
+
+    let outcomes = race(|index| {
+        let app = app.clone();
+        let observed = observed.clone();
+        async move {
+            app.scope(async || {
+                laravel::resolve::<Store>()
+                    .await
+                    .unwrap()
+                    .rotate_refresh(&observed, now(), 120, |_, _| Some(pair(index + 50, now())))
+                    .await
+                    .unwrap()
+            })
+            .await
+        }
+    })
+    .await;
+    assert!(matches!(
+        outcomes,
+        (RefreshExchange::Issued(_), RefreshExchange::Contended)
+            | (RefreshExchange::Contended, RefreshExchange::Issued(_))
+    ));
+}
+
+#[laravel::test(app = application)]
+async fn a_bad_exchange_spends_the_code_and_replay_of_a_used_successor_revokes_the_grant() {
+    let store = laravel::resolve::<Store>().await.unwrap();
+    let events = event::fake();
+    let client = store
+        .insert_dcr_client(&client("mcp_c_replay"), now())
+        .await
+        .unwrap();
+    let grant = store
+        .create_or_reuse_grant("42", &client, "example", &[], now())
+        .await
+        .unwrap();
+    store
+        .insert_code(
+            &grant.id,
+            &digest(1),
+            &authorization(),
+            seconds(now(), 300),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.exchange_code(&digest(1), now(), |_, _| None).await.unwrap(),
+        CodeExchange::Rejected
+    );
+    assert_eq!(
+        store
+            .exchange_code(&digest(1), now(), |_, _| unreachable!())
+            .await
+            .unwrap(),
+        CodeExchange::Replayed
+    );
+
+    store
+        .insert_pair(&grant.id, None, &pair(10, now()), now())
+        .await
+        .unwrap()
+        .unwrap();
+    for index in [20, 30] {
+        let before = store.find_refresh(&digest(11)).await.unwrap().unwrap();
+        assert!(matches!(
+            store
+                .rotate_refresh(&before, now(), 120, |_, _| Some(pair(index, now())))
+                .await
+                .unwrap(),
+            RefreshExchange::Issued(_)
+        ));
+    }
+    assert!(
+        store
+            .find_access(&digest(10))
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_some()
+    );
+    assert!(
+        store
+            .find_access(&digest(20))
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_some()
+    );
+    let successor = store.find_access(&digest(30)).await.unwrap().unwrap();
+    assert!(store.touch_access(&successor, now()).await.unwrap());
+    assert!(store.touch_access(&successor, seconds(now(), 60)).await.unwrap());
+    assert_eq!(
+        store
+            .find_active_grant(&grant.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_used_at,
+        Some(now())
+    );
+
+    let used_successor = store.find_access(&digest(30)).await.unwrap().unwrap();
+    let original = store.find_refresh(&digest(11)).await.unwrap().unwrap();
+    assert_eq!(
+        store
+            .rotate_refresh(&original, now(), 120, |_, _| Some(pair(40, now())))
+            .await
+            .unwrap(),
+        RefreshExchange::Replayed
+    );
+    assert!(store.find_active_grant(&grant.id).await.unwrap().is_none());
+    assert!(
+        store
+            .find_access(&digest(30))
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_some()
+    );
+    assert!(
+        !store
+            .touch_access(&used_successor, seconds(now(), 2))
+            .await
+            .unwrap()
+    );
+    assert_eq!(events.dispatched::<RefreshTokenReplayed>().len(), 1);
+    assert_eq!(events.dispatched::<GrantRevoked>().len(), 1);
+}
+
+#[laravel::test(app = application)]
+async fn pruning_uses_each_record_types_own_cutoff() {
+    let store = laravel::resolve::<Store>().await.unwrap();
+    let old = seconds(now(), -100 * 86_400);
+    let active = store
+        .insert_dcr_client(&client("mcp_c_active"), old)
+        .await
+        .unwrap();
+    let idle = store.insert_dcr_client(&client("mcp_c_idle"), old).await.unwrap();
+    let revoked = store
+        .insert_dcr_client(&client("mcp_c_revoked"), old)
+        .await
+        .unwrap();
+    store
+        .upsert_cimd_client(&client("https://client.example/id.json"), old)
+        .await
+        .unwrap();
+    let grant = store
+        .create_or_reuse_grant("42", &active, "example", &[], old)
+        .await
+        .unwrap();
+    let revoked_grant = store
+        .create_or_reuse_grant("42", &revoked, "example", &[], old)
+        .await
+        .unwrap();
+    store
+        .revoke(&revoked_grant.id, "42", RevocationReason::User, old)
+        .await
+        .unwrap();
+    store
+        .insert_pending(&idle, &authorization(), None, old, old)
+        .await
+        .unwrap();
+    store
+        .insert_code(&grant.id, &digest(1), &authorization(), old, old)
+        .await
+        .unwrap();
+    store
+        .insert_pair(&grant.id, None, &pair(10, old), old)
+        .await
+        .unwrap();
+    store
+        .insert_pair(&grant.id, None, &pair(20, now()), now())
+        .await
+        .unwrap();
+
+    let counts = store.prune(now(), 90).await.unwrap();
+    assert_eq!(
+        (
+            counts.pending,
+            counts.codes,
+            counts.tokens,
+            counts.grants,
+            counts.clients
+        ),
+        (1, 1, 1, 1, 2)
+    );
+    assert!(store.find_access(&digest(20)).await.unwrap().is_some());
+    assert!(store.find_active_grant(&grant.id).await.unwrap().is_some());
+    assert!(
+        store
+            .find_client("https://client.example/id.json")
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[laravel::test(app = application)]
+async fn application_owned_integer_columns_accept_decimal_ids() {
+    db::default_connection()
+        .unwrap()
+        .schema()
+        .create("external_grants", |table| {
+            table.ulid("id").primary();
+            table.big_integer("user_id");
+            table.ulid("mcp_oauth_client_id");
+            table.json("scopes");
+            table.string("family");
+            table.timestamp("last_used_at").nullable();
+            table.timestamp("revoked_at").nullable();
+            table.timestamps();
+        })
+        .await
+        .unwrap();
+    db::table("external_grants")
+        .insert(values! {
+            id: "existed", user_id: 42_i64, mcp_oauth_client_id: "unused",
+            scopes: laravel::db::Json(["mcp"]), family: "example",
+        })
+        .await
+        .unwrap();
+    let settings = McpOAuthConfig {
+        table_prefix: "external_".into(),
+        migrations: false,
+        ..McpOAuthConfig::default()
+    };
+    let store = Store::new(&settings).unwrap().with_integer_user_ids();
+    let found = store.find_active_grant("existed").await.unwrap().unwrap();
+    assert_eq!(found.user_id, "42");
+    assert!(
+        db::table("external_grants")
+            .filter(col("user_id").eq(42_i64))
+            .exists()
+            .await
+            .unwrap()
+    );
+}

@@ -5,7 +5,7 @@ documentation = "https://docs.rs/laravel-rust-mcp-oauth"
 readme = "README.md"
 keywords = ["laravel", "mcp-oauth"]
 categories = ["web-programming"]
-include = ["src/**", "examples/**", "README.md", "LICENSE", "Cargo.toml"]
+include = ["src/**", "database/migrations/**", "examples/**", "README.md", "LICENSE", "Cargo.toml", "build.rs"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,7 +14,43 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+# Temporary, while modules are built in parallel; removed before the first release.
+dev-protocol = ["dep:unicode-normalization"]
+dev-fetch = []
+dev-foundation = ["dep:laravel-rust"]
+# The database the tables live in. Applications usually enable the driver through their own
+# `laravel-rust` dependency; these exist for standalone builds such as docs.rs
+# (laravel/rust-framework#419).
+postgres = ["laravel-rust?/database-postgres"]
+mysql = ["laravel-rust?/database-mysql"]
+sqlite = ["laravel-rust?/database-sqlite"]
+
 [dependencies]
+base64 = "0.23.1"
+jiff = { version = "1", features = ["serde"] }
+laravel-rust = { workspace = true, features = ["database"], optional = true }
+rand = "0.10.4"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+thiserror = "2.0.21"
+tokio = { version = "1", features = ["net", "time"] }
+unicode-normalization = { version = "0.1.26", optional = true }
+url = "2.5.9"
+webpki-roots = "1"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+laravel-rust = { workspace = true, features = ["database-sqlite"] }
+proptest = "1.12.0"
+tempfile = "3.27"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }

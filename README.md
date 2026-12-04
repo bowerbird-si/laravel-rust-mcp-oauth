@@ -35,11 +35,11 @@ See the [guide](docs/index.md).
 <!-- kit:compatibility -->
 | Crate | Framework | MSRV |
 | --- | --- | --- |
-| `laravel-rust-mcp-oauth` | none | 1.99 |
+| `laravel-rust-mcp-oauth` | `laravel-rust` 0.2 | 1.99 |
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-1 tests (counted by `kit readme`)
+90 tests (counted by `kit readme`)
 <!-- /kit:counts -->
 
 ## Contributing

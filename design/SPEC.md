@@ -303,7 +303,10 @@ The crate ships the view and a problem page in MiniJinja. Applications override 
   first; any failure after that (expired, wrong redirect URI, wrong verifier, wrong resource, revoked
   grant) leaves it spent, and the client starts a new authorization. Verifiers are 43 to 128 characters of
   the RFC 7636 alphabet; a challenge is exactly 43 base64url characters.
-- `refresh_token`: `refresh_token`, optional `resource` and `scope` (which may only narrow).
+- `refresh_token`: `refresh_token`, optional `resource` and `scope`. Scopes and resource belong to the
+  grant, not to each token: a `scope` that asks for more than the grant has is refused with
+  `invalid_scope`, and a narrower one is answered with the grant's scopes, named in the response's
+  `scope`. A `resource` other than the configured one is `invalid_target`.
 - Answer: `{"access_token", "token_type": "Bearer", "expires_in", "refresh_token", "scope"}` with
   `Cache-Control: no-store`.
 
@@ -402,6 +405,8 @@ unverified.
 - An MCP server, MCP Apps or MCP test helpers.
 - A general OAuth 2.1 or OpenID Connect provider: no confidential clients, client credentials, JWT access
   tokens, `id_token`, userinfo or introspection.
+- Client authentication with `private_key_jwt`, which some published metadata documents declare. Such
+  clients connect through DCR as public clients (decision 0008). A candidate for a later minor version.
 - Remembered consent: every connection is approved by a person.
 - Sign-in and registration: the application's own auth does that.
 - An admin UI beyond the connections API and the `mcp-oauth:clients` command.
