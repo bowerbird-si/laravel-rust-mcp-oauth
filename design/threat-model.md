@@ -1,0 +1,53 @@
+# Threat model
+
+What the crate protects, who attacks it, and which rule stops each attack. Each rule has a test; the
+test names are listed in `docs/security.md` once they exist.
+
+## Assets
+
+- **Grants**: a person's permission for one app to act as them on the MCP server.
+- **Access and refresh tokens**, and **authorization codes**: bearer credentials for a grant.
+- **The approval decision**: a person's click that creates a grant.
+- **The server's network position**: the CIMD fetcher makes outbound requests on anyone's behalf.
+
+## Attackers
+
+1. A malicious MCP client, or a page pretending to be one, that a person is tricked into approving.
+2. Someone who holds a leaked code or refresh token (logs, a shared screen, a compromised client).
+3. A malicious website in the person's browser (CSRF, clickjacking, DNS rebinding).
+4. An unauthenticated attacker on the internet hitting the endpoints at volume.
+5. A client ID URL chosen to reach the server's own network (SSRF).
+
+## Threats and rules
+
+| Threat | Rule |
+| --- | --- |
+| Consent phishing: an app named "Claude" that isn't | The page names the app by its CIMD or redirect host; unreviewed apps are labelled; lookalike names (after NFKC and a confusables fold) get a "cancel" warning; no remembered consent |
+| Code interception | PKCE S256 required; `plain` and missing challenges refused; verifier length and alphabet checked; codes bound to client, redirect URI, challenge, resource and scopes |
+| Code replay | Codes are single use; a second use revokes every token issued from the code |
+| Brute force of a verifier | A code is spent by its first exchange attempt, right or wrong; codes live five minutes |
+| Refresh token theft | Rotation on every use; reuse outside the grace window, or of a token whose successor was used, revokes the whole grant and emits `RefreshTokenReplayed` |
+| Open redirect | Redirect URIs matched exactly (loopback: any port); errors before the client and redirect URI are trusted never redirect; userinfo, fragments, non-numeric ports and dangerous schemes refused |
+| Token for another server used here | RFC 8707 resource checked at authorize, at the token endpoint and on every protected request |
+| Mix-up between authorization servers | `iss` on every authorization response (RFC 9207) |
+| CSRF on the approval form | The `web` group's CSRF check; the pending approval is bound to its ID and consumed once |
+| Clickjacking | `frame-ancestors 'none'` and `X-Frame-Options: DENY` on the approval page |
+| Code leaked through Referer | `Referrer-Policy: no-referrer` on the redirect that carries the code |
+| SSRF through CIMD | HTTPS on 443 only; public addresses only, checked after resolution; connection pinned to the checked address; no redirects, proxies or cookies; 5 s and 10 KB caps; local names refused |
+| Metadata or resource poisoned by a forged `Host` | Every advertised URL comes from `APP_URL` and config |
+| DNS rebinding against the MCP route | The `Origin` check compares against `APP_URL`, never `Host` |
+| Endpoint flooding, CIMD fetch amplification | Per-address limits on authorize (checked before any fetch), register and token; per-account limits on approvals |
+| Database leak | Only SHA-256 digests of codes and tokens are stored; tokens are 256-bit random, so digests can't be reversed |
+| Secrets in logs | Tokens, codes, verifiers and `Location` headers with a code never logged; `Debug` redacts them |
+| Suspended or deleted user keeps access | `can_use` on every protected request; `revoke_all` for suspension, password changes and deletion; token, grant and user read from the writer, so a lagging replica can't resurrect them |
+| A disconnected client keeps a sibling token | Revoking any token of a grant revokes the whole grant |
+| A known client's callback hidden among others in a DCR registration | "Verified" is decided from the selected redirect URI, not from the registration as a whole |
+| A stale CIMD document keeps a removed callback alive | Cached copies stand in only for transient failures and for at most `metadata_max_stale_hours`; a 4xx or invalid document ends them |
+| Storage outage forcing mass re-authentication | A store error gives 503, not 401 |
+| Header injection in the challenge | Quoted strings escaped in `WWW-Authenticate` |
+
+## Out of scope
+
+- A compromised application server or database with write access.
+- Malware on the person's machine that reads the client's token store.
+- The security of the application's own sign-in; the approval page relies on it.
