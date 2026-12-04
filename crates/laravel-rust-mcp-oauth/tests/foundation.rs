@@ -1165,6 +1165,144 @@ async fn pruning_preserves_clients_until_their_pending_approvals_expire() {
     }
 }
 
+#[tokio::test]
+async fn prune_pages_through_fresh_clients_without_checking_dependencies() {
+    Backend::Sqlite
+        .run(builder(), false, |app| async move {
+            app.scope(async || {
+                let store = laravel::resolve::<Store>().await.unwrap();
+                db::transaction(async |_| {
+                    for index in 0..2_000 {
+                        store
+                            .insert_dcr_client(&client(&format!("mcp_c_fresh_{index}")), now())
+                            .await?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+
+                db::listen(|query| {
+                    if query.sql.contains("mcp_oauth_clients") {
+                        assert!(!query.sql.contains("mcp_grants"));
+                        assert!(!query.sql.contains("mcp_authorization_requests"));
+                    }
+                });
+
+                let pruned = store.prune(now(), 90).await.unwrap();
+                assert_eq!(pruned, Default::default());
+                assert_eq!(db::table("mcp_oauth_clients").count().await.unwrap(), 2_000);
+            })
+            .await;
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prune_releases_the_writer_between_batches_and_keeps_a_new_pending_approval() {
+    use std::time::Duration;
+
+    use tokio::{sync::Notify, time::timeout};
+
+    let grant_batch_committed = Arc::new(Notify::new());
+    let writer_finished = Arc::new(Notify::new());
+    let app_builder = builder().with_events({
+        let grant_batch_committed = grant_batch_committed.clone();
+        let writer_finished = writer_finished.clone();
+        move |events, _| {
+            events.listen(move |event: event::Event<GrantRevoked>| {
+                let grant_batch_committed = grant_batch_committed.clone();
+                let writer_finished = writer_finished.clone();
+                async move {
+                    if event.reason == RevocationReason::Prune {
+                        grant_batch_committed.notify_one();
+                        timeout(Duration::from_secs(10), writer_finished.notified())
+                            .await
+                            .map_err(|_| laravel::Error::msg("the concurrent writer did not finish"))?;
+                    }
+                    Ok::<(), laravel::Error>(())
+                }
+            });
+        }
+    });
+    Backend::Sqlite
+        .run(app_builder, false, |app| async move {
+            let (store, approval, stale_client) = app
+                .scope(async || {
+                    let store = laravel::resolve::<Store>().await.unwrap();
+                    let old = seconds(now(), -91 * 86_400);
+                    let stale_client = store
+                        .insert_dcr_client(&client("mcp_c_new_pending"), old)
+                        .await
+                        .unwrap();
+                    let approval_client = store
+                        .insert_dcr_client(&client("mcp_c_approval"), now())
+                        .await
+                        .unwrap();
+                    let expires = seconds(now(), 300);
+                    let approval = store
+                        .insert_pending(&approval_client, &authorization(), None, expires, now())
+                        .await
+                        .unwrap();
+                    let grant = store
+                        .create_or_reuse_grant("42", &approval_client, "example", &["mcp".into()], old)
+                        .await
+                        .unwrap();
+                    assert!(
+                        store
+                            .revoke(&grant.id, "42", RevocationReason::Application, old)
+                            .await
+                            .unwrap()
+                    );
+                    (store, approval, stale_client)
+                })
+                .await;
+
+            let writer = tokio::spawn({
+                let app = app.clone();
+                let store = store.clone();
+                async move {
+                    timeout(Duration::from_secs(10), grant_batch_committed.notified())
+                        .await
+                        .expect("prune did not commit its grant batch");
+                    let outcome = timeout(
+                        Duration::from_secs(4),
+                        app.scope(async || {
+                            let expires = seconds(now(), 300);
+                            let decision = store
+                                .decide_pending(&approval, now(), |_| {
+                                    Ok(Some(Approval {
+                                        user_id: "42".into(),
+                                        family: "example".into(),
+                                        code_hash: digest(1),
+                                        expires_at: expires,
+                                    }))
+                                })
+                                .await?;
+                            let pending = store
+                                .insert_pending(&stale_client, &authorization(), None, expires, now())
+                                .await?;
+                            Ok::<_, laravel_rust_mcp_oauth::error::Error>((decision, pending))
+                        }),
+                    )
+                    .await;
+                    writer_finished.notify_one();
+                    outcome.expect("approval and insertion waited for prune's writer lock")
+                }
+            });
+            let pruned = app.scope(async || store.prune(now(), 90).await).await.unwrap();
+            let (decision, pending) = writer.await.unwrap().unwrap();
+            assert!(decision.unwrap().approved.is_some());
+            assert_eq!((pruned.grants, pruned.clients), (1, 0));
+            app.scope(async || {
+                assert!(store.find_live_pending(&pending, now()).await.unwrap().is_some());
+                assert!(store.find_client("mcp_c_new_pending").await.unwrap().is_some());
+            })
+            .await;
+        })
+        .await;
+}
+
 #[laravel::test(app = application)]
 async fn application_owned_integer_columns_accept_decimal_ids() {
     db::default_connection()

@@ -6,6 +6,11 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     let oauth_clients = table_name("oauth_clients")?;
     let client_foreign = table_name("grant_client_fk")?;
     let user_revoked = table_name("grant_user_revoked_idx")?;
+    // InnoDB already indexes the referencing column for the foreign key.
+    let client_index = match tx.driver() {
+        Driver::MySql | Driver::MariaDb => None,
+        _ => Some(table_name("grant_client_idx")?),
+    };
     let collation = match tx.driver() {
         Driver::MySql => Some("utf8mb4_0900_bin"),
         Driver::MariaDb => Some("utf8mb4_nopad_bin"),
@@ -23,6 +28,9 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 .references(oauth_clients)
                 .name(client_foreign)
                 .cascade_on_delete();
+            if let Some(client_index) = client_index {
+                table.index("mcp_oauth_client_id").name(client_index);
+            }
             // An application's integer, UUID, or string ID is represented as text.
             table.string("user_id");
             table.json("scopes");

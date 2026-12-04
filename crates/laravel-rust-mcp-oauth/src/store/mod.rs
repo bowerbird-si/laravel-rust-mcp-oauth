@@ -955,153 +955,172 @@ impl Store {
     pub async fn prune(&self, now: Timestamp, retention_days: u32) -> Result<Pruned> {
         let cutoff = days_before(now, 30);
         let cimd_cutoff = now.saturating_sub(self.cimd_retention).unwrap_or(Timestamp::MIN);
-        Ok(db::transaction_with_attempts(3, async |_| {
-            let pending_rows = self.table(PENDING);
-            // Acquire SQLite's write lock before scanning rows that may be deleted.
-            Self::lock_sqlite_row(&pending_rows).await?;
-            let pending = prune_batches(
-                &pending_rows,
-                ["id", "expires_at"],
-                |(id, expiry): (String, Timestamp)| (id, expiry <= now),
-                async |_| Ok(()),
-            )
-            .await?;
-            let codes = prune_batches(
-                &self.table(CODE),
-                ["id", "expires_at"],
-                |(id, expiry): (i64, Timestamp)| (id, expiry <= now),
-                async |_| Ok(()),
-            )
-            .await?;
-            let tokens = prune_batches(
-                &self.table(TOKEN),
-                ["id", "access_expires_at", "refresh_expires_at"],
-                |(id, access, refresh): (i64, Timestamp, Option<Timestamp>)| {
-                    (
-                        id,
-                        access <= cutoff && refresh.is_none_or(|expires| expires <= cutoff),
-                    )
-                },
-                async |_| Ok(()),
-            )
-            .await?;
-            let grant_cutoff = days_before(now, retention_days);
-            let grants = prune_batches(
-                &self.table(GRANT).filter(col("revoked_at").is_not_null()),
-                ["id", "revoked_at"],
-                |(id, revoked): (String, Timestamp)| (id, revoked <= grant_cutoff),
-                async |ids| {
-                    for grant_id in ids {
-                        let grant_id = grant_id.clone();
-                        db::after_commit(move || {
-                            event::dispatch(GrantRevoked {
-                                grant_id,
-                                reason: RevocationReason::Prune,
-                            })
+        let pending = prune_batches(
+            &self.table(PENDING),
+            ["id", "expires_at"],
+            |(id, expiry): (String, Timestamp)| (id, expiry <= now),
+            delete_pruned,
+        )
+        .await?;
+        let codes = prune_batches(
+            &self.table(CODE),
+            ["id", "expires_at"],
+            |(id, expiry): (i64, Timestamp)| (id, expiry <= now),
+            delete_pruned,
+        )
+        .await?;
+        let tokens = prune_batches(
+            &self.table(TOKEN),
+            ["id", "access_expires_at", "refresh_expires_at"],
+            |(id, access, refresh): (i64, Timestamp, Option<Timestamp>)| {
+                (
+                    id,
+                    access <= cutoff && refresh.is_none_or(|expires| expires <= cutoff),
+                )
+            },
+            delete_pruned,
+        )
+        .await?;
+        let grant_cutoff = days_before(now, retention_days);
+        let grants = prune_batches(
+            &self.table(GRANT).filter(col("revoked_at").is_not_null()),
+            ["id", "revoked_at"],
+            |(id, revoked): (String, Timestamp)| (id, revoked <= grant_cutoff),
+            |query, ids: Vec<String>| async move {
+                let deleted = delete_pruned(query, ids.iter().cloned()).await?;
+                for grant_id in ids {
+                    db::after_commit(move || {
+                        event::dispatch(GrantRevoked {
+                            grant_id,
+                            reason: RevocationReason::Prune,
                         })
-                        .await?;
-                    }
-                    Ok(())
-                },
-            )
-            .await?;
-
-            let client_id = format!("{}.id", self.name(CLIENT));
-            let grants_for_client = self
-                .table(GRANT)
-                .filter(col("mcp_oauth_client_id").eq(col(&client_id)));
-            let pending_for_client = pending_rows.filter(col("mcp_oauth_client_id").eq(col(client_id)));
-            // The sweep already removed expired requests. A pending row created during the
-            // sweep keeps its client until a later sweep can check that row's expiry.
-            let unused_clients = self
-                .table(CLIENT)
-                .filter(!exists(grants_for_client))
-                .filter(!exists(pending_for_client));
-            let clients = prune_batches(
-                &unused_clients,
-                ["id", "registration", "created_at", "metadata_fetched_at"],
-                |(id, registration, created, fetched): (
-                    String,
-                    String,
-                    Option<Timestamp>,
-                    Option<Timestamp>,
-                )| {
-                    let stale = match registration.as_str() {
-                        "dcr" => created.is_some_and(|time| time <= cutoff),
-                        "cimd" => fetched.is_some_and(|time| time < cimd_cutoff),
-                        _ => false,
-                    };
-                    (id, stale)
-                },
-                async |_| Ok(()),
-            )
-            .await?;
-            Ok(Pruned {
-                pending,
-                codes,
-                tokens,
-                grants,
-                clients,
-            })
+                    })
+                    .await?;
+                }
+                Ok(deleted)
+            },
+        )
+        .await?;
+        let clients = prune_batches(
+            &self.table(CLIENT),
+            ["id", "registration", "created_at", "metadata_fetched_at"],
+            |(id, registration, created, fetched): (String, String, Option<Timestamp>, Option<Timestamp>)| {
+                let stale = match registration.as_str() {
+                    "dcr" => created.is_some_and(|time| time <= cutoff),
+                    "cimd" => fetched.is_some_and(|time| time < cimd_cutoff),
+                    _ => false,
+                };
+                (id, stale)
+            },
+            |query, ids| self.delete_unused_clients(query, ids),
+        )
+        .await?;
+        Ok(Pruned {
+            pending,
+            codes,
+            tokens,
+            grants,
+            clients,
         })
-        .await?)
+    }
+
+    async fn delete_unused_clients(&self, query: Builder, stale: Vec<String>) -> laravel::Result<u64> {
+        let client_id = format!("{}.id", self.name(CLIENT));
+        let current_read = matches!(
+            db::default_connection()?.driver(),
+            db::Driver::MySql | db::Driver::MariaDb
+        );
+        let dependents = |table| {
+            let rows = self
+                .table(table)
+                .filter(col("mcp_oauth_client_id").eq(col(&client_id)));
+            // InnoDB locking reads see rows committed after the page read's snapshot.
+            if current_read {
+                rows.lock_for_update()
+            } else {
+                rows
+            }
+        };
+        // The client locks prevent concurrent references through the foreign keys. Any surviving
+        // pending row, including one created after the expiry sweep, still protects its client.
+        delete_pruned(
+            query
+                .filter(!exists(dependents(GRANT)))
+                .filter(!exists(dependents(PENDING))),
+            stale,
+        )
+        .await
     }
 }
 
-/// Check decoded times in keyset batches, then lock and recheck the deletion candidates.
-async fn prune_batches<Id, Row, const N: usize>(
+/// Check decoded times in keyset batches, locking and deleting candidates in each transaction.
+async fn prune_batches<Id, Row, DeleteFuture, const N: usize>(
     query: &Builder,
     columns: [&str; N],
     inspect: impl Fn(Row) -> (Id, bool),
-    mut after_delete: impl AsyncFnMut(&[Id]) -> laravel::Result<()>,
+    delete: impl Fn(Builder, Vec<Id>) -> DeleteFuture + Sync,
 ) -> laravel::Result<u64>
 where
     Row: FromRow + Send,
+    DeleteFuture: Future<Output = laravel::Result<u64>> + Send,
     Id: Clone + IntoExpr + Send + Sync,
 {
     let rows = query.clone().select(columns).order_by(col("id").asc());
     let mut after = None;
     let mut count = 0;
     loop {
-        let page = match after.take() {
-            Some(id) => rows.clone().filter(col("id").gt(id)),
+        let page = match &after {
+            Some(id) => rows.clone().filter(col("id").gt(Id::clone(id))),
             None => rows.clone(),
         };
-        let page = page.limit(500).get::<Row>().await?;
-        if page.is_empty() {
-            return Ok(count);
-        }
-        let mut candidates = Vec::new();
-        for row in page {
-            let (id, expired) = inspect(row);
-            after = Some(id.clone());
-            if expired {
-                candidates.push(id);
+        let (last, deleted) = db::transaction_with_attempts(3, async |_| {
+            // Acquire SQLite's writer lock before reading a page that may be deleted.
+            Store::lock_sqlite_row(query).await?;
+            let page = page.clone().limit(500).get::<Row>().await?;
+            let mut last = None;
+            let mut candidates = Vec::new();
+            for row in page {
+                let (id, expired) = inspect(row);
+                last = Some(id.clone());
+                if expired {
+                    candidates.push(id);
+                }
             }
-        }
-        if candidates.is_empty() {
-            continue;
-        }
-        let locked = rows
-            .clone()
-            .filter(col("id").is_in(candidates))
-            .lock_for_update()
-            .get::<Row>()
-            .await?;
-        let expired: Vec<_> = locked
-            .into_iter()
-            .map(&inspect)
-            .filter_map(|(id, expired)| expired.then_some(id))
-            .collect();
-        if !expired.is_empty() {
-            count += query
+            if candidates.is_empty() {
+                return Ok((last, 0));
+            }
+            let locked = rows
                 .clone()
-                .filter(col("id").is_in(expired.iter().cloned()))
-                .delete()
+                .filter(col("id").is_in(candidates))
+                .lock_for_update()
+                .get::<Row>()
                 .await?;
-            after_delete(&expired).await?;
-        }
+            let expired: Vec<_> = locked
+                .into_iter()
+                .map(&inspect)
+                .filter_map(|(id, expired)| expired.then_some(id))
+                .collect();
+            let deleted = if expired.is_empty() {
+                0
+            } else {
+                delete(query.clone(), expired).await?
+            };
+            Ok((last, deleted))
+        })
+        .await?;
+        let Some(last) = last else {
+            return Ok(count);
+        };
+        after = Some(last);
+        count += deleted;
     }
+}
+
+async fn delete_pruned<Id: IntoExpr>(
+    query: Builder,
+    ids: impl IntoIterator<Item = Id>,
+) -> laravel::Result<u64> {
+    query.filter(col("id").is_in(ids)).delete().await
 }
 
 fn access_is_live(token: &Token, now: Timestamp) -> bool {
