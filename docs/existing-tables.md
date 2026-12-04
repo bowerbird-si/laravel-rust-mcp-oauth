@@ -23,7 +23,7 @@ different `table_prefix` values. Sharing tables is for two implementations of th
 
 Point the crate at the tables and let the other implementation keep owning the schema.
 
-```env
+```sh
 MCP_OAUTH_MIGRATIONS=false
 MCP_OAUTH_SCHEDULE_PRUNE=false
 MCP_OAUTH_TABLE_PREFIX=mcp_
