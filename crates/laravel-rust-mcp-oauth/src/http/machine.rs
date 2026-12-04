@@ -314,8 +314,9 @@ pub(super) async fn revoke(
 async fn revoke_grant(config: &McpOAuthConfig, store: &Store, request: Request) -> HttpResult<Response> {
     limit("revoke", request.ip(), config.tokens_per_minute, false).await?;
     let input = form(request).await?;
-    let client_id =
-        argument(&input, "client_id").ok_or_else(|| Failure::request("client_id is required."))?;
+    let client_id = argument(&input, "client_id")
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| Failure::request("client_id is required."))?;
     let token = argument(&input, "token").ok_or_else(|| Failure::request("token is required."))?;
     if !secret::fits(token) {
         return Err(Failure::request("The token is empty or too long."));

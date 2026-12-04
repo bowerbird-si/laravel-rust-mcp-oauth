@@ -613,7 +613,7 @@ async fn a_different_registered_redirect_uri_spends_the_code(app: Application) {
 }
 
 #[laravel::test(app = application)]
-async fn revocation_requires_the_client_id(app: Application) {
+async fn revocation_requires_a_nonblank_client_id(app: Application) {
     let events = event::fake();
     let code = code(&app, CIMD, CALLBACK, &[]).await;
     let pair = exchange(&app, CIMD, &code, &[]).await.assert_ok().json();
@@ -623,6 +623,10 @@ async fn revocation_requires_the_client_id(app: Application) {
         .form([("token", string(&pair, "access_token"))])
         .await;
     oauth_error(&response, 400, "invalid_request");
+    for client_id in ["", " \t\r\n ", "\u{2003}"] {
+        let response = revoke(&app, client_id, string(&pair, "access_token")).await;
+        oauth_error(&response, 400, "invalid_request");
+    }
     refresh(&app, CIMD, string(&pair, "refresh_token"), &[])
         .await
         .assert_ok();
@@ -805,7 +809,7 @@ async fn untrusted_errors_render_the_problem_page_without_redirecting(app: Appli
 async fn approval_uses_the_selected_callback_and_applies_csrf_and_security_headers(app: Application) {
     let dcr = register(
         &app,
-        "OpenAI",
+        "Open AI Helper",
         &[
             CALLBACK,
             "https://other.example/callback",

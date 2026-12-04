@@ -15,8 +15,9 @@ use laravel::config::{
 use laravel::db::{self, col, values};
 use laravel::event;
 use laravel::hash::PasswordHash;
-use laravel::testing::MakesConsoleRequests;
+use laravel::testing::{MakesConsoleRequests, MakesHttpRequests};
 use laravel::{Application, foundation::ApplicationBuilder};
+use laravel_rust_mcp_oauth::McpOAuth;
 use laravel_rust_mcp_oauth::config::McpOAuthConfig;
 use laravel_rust_mcp_oauth::events::{GrantCreated, GrantRevoked, RefreshTokenReplayed, RevocationReason};
 use laravel_rust_mcp_oauth::provider::McpOAuthServiceProvider;
@@ -832,6 +833,211 @@ async fn a_replaced_refresh_token_past_expiry_is_rejected_without_revoking_the_g
     events.assert_dispatched_times::<RefreshTokenReplayed>(0);
 }
 
+fn foreign_timestamp(text: &str) -> db::Expr {
+    if db::default_connection().unwrap().driver() == db::Driver::Postgres {
+        db::expr(db::raw!("CAST({text} AS timestamp)"))
+    } else {
+        db::expr(text)
+    }
+}
+
+async fn revoke_honors_foreign_access_and_refresh_expiry(app: Application) {
+    app.travel_to(now());
+    for (use_access, expiry, revoked) in [
+        (true, "2026-12-04 12:00:00", false),
+        (false, "2026-12-04 11:00:00", false),
+        (true, "2026-12-04 13:00:00", true),
+        (false, "2026-12-04 13:00:00", true),
+    ] {
+        let pair = app
+            .scope(async || {
+                let pair = McpOAuth::testing().token_for(&User).await.unwrap();
+                let expiry = foreign_timestamp(expiry);
+                db::table("mcp_tokens")
+                    .filter(col("mcp_grant_id").eq(&pair.grant_id))
+                    .update(values! { access_expires_at: expiry.clone(), refresh_expires_at: expiry })
+                    .await
+                    .unwrap();
+                pair
+            })
+            .await;
+        let credential = if use_access { &pair.access } else { &pair.refresh };
+        app.post("/oauth/revoke")
+            .form([
+                ("client_id", pair.client_id.as_str()),
+                ("token", credential.as_str()),
+            ])
+            .await
+            .assert_ok()
+            .assert_exact_json(serde_json::json!({}));
+        app.scope(async || {
+            let store = laravel::resolve::<Store>().await.unwrap();
+            assert_eq!(
+                store.find_active_grant(&pair.grant_id).await.unwrap().is_none(),
+                revoked
+            );
+        })
+        .await;
+    }
+}
+
+async fn pending_and_code_claims_honor_foreign_expiry() {
+    let store = laravel::resolve::<Store>().await.unwrap();
+    let client = store
+        .insert_dcr_client(&client("mcp_c_foreign"), now())
+        .await
+        .unwrap();
+    let grant = store
+        .create_or_reuse_grant("42", &client, "example", &[], now())
+        .await
+        .unwrap();
+    let auth = authorization();
+
+    for (index, live, expires) in [
+        (1, true, "2026-12-04 13:00:00"),
+        (2, false, "2026-12-04 11:00:00"),
+    ] {
+        let pending = store
+            .insert_pending(&client, &auth, None, now(), now())
+            .await
+            .unwrap();
+        db::table("mcp_authorization_requests")
+            .filter(col("id").eq(&pending))
+            .update(values! { expires_at: foreign_timestamp(expires) })
+            .await
+            .unwrap();
+        assert_eq!(
+            store.find_live_pending(&pending, now()).await.unwrap().is_some(),
+            live
+        );
+        let decision = store
+            .decide_pending(&pending, now(), |_| {
+                assert!(live);
+                Ok(None)
+            })
+            .await
+            .unwrap();
+        assert_eq!(decision.is_some(), live);
+        if let Some(decision) = decision {
+            assert_eq!(decision.pending.expires_at, now());
+        }
+
+        let hash = digest(index);
+        let code = store
+            .insert_code(&grant.id, &hash, &auth, now(), now())
+            .await
+            .unwrap();
+        db::table("mcp_authorization_codes")
+            .filter(col("id").eq(code))
+            .update(values! { expires_at: foreign_timestamp(expires) })
+            .await
+            .unwrap();
+        let exchange = store
+            .exchange_code(&hash, now(), |_, _| {
+                assert!(live);
+                Some(pair(10, now()))
+            })
+            .await
+            .unwrap();
+        if live {
+            assert!(matches!(exchange, CodeExchange::Issued(_)));
+        } else {
+            assert_eq!(exchange, CodeExchange::Rejected);
+        }
+        assert_eq!(store.code(code).await.unwrap().unwrap().used_at, Some(now()));
+    }
+}
+
+async fn cimd_replaces_metadata_written_with_a_foreign_timestamp() {
+    let store = laravel::resolve::<Store>().await.unwrap();
+    let mut metadata = client("https://client.example/foreign.json");
+    let registered = store.upsert_cimd_client(&metadata, now()).await.unwrap();
+    db::table("mcp_oauth_clients")
+        .filter(col("id").eq(&registered.id))
+        .update(values! { metadata_fetched_at: foreign_timestamp("2026-12-04 11:00:00") })
+        .await
+        .unwrap();
+
+    metadata.redirect_uris.push("https://client.example/added".into());
+    let refreshed = store.upsert_cimd_client(&metadata, now()).await.unwrap();
+    assert_eq!(refreshed.redirect_uris, metadata.redirect_uris);
+    assert_eq!(refreshed.metadata_fetched_at, Some(now()));
+}
+
+async fn prune_keeps_live_foreign_rows_and_removes_expired_ones() {
+    let store = laravel::resolve::<Store>().await.unwrap();
+    let old = seconds(now(), -45 * 86_400);
+    let auth = authorization();
+    let mut rows = Vec::new();
+    for (index, keep, expiry, retention) in [
+        (1, true, "2026-12-04 12:00:00.000001", "2026-11-04 13:00:00"),
+        (2, false, "2026-12-04 11:00:00", "2026-11-04 11:00:00"),
+    ] {
+        let registration = format!("mcp_c_foreign_pending_{index}");
+        let client_id = store
+            .insert_dcr_client(&client(&registration), old)
+            .await
+            .unwrap();
+        let pending = store
+            .insert_pending(&client_id, &auth, None, now(), now())
+            .await
+            .unwrap();
+        db::table("mcp_authorization_requests")
+            .filter(col("id").eq(&pending))
+            .update(values! { expires_at: foreign_timestamp(expiry) })
+            .await
+            .unwrap();
+
+        let registration_with_grant = format!("mcp_c_foreign_grant_{index}");
+        let grant_client = store
+            .insert_dcr_client(&client(&registration_with_grant), old)
+            .await
+            .unwrap();
+        let grant = store
+            .create_or_reuse_grant("42", &grant_client, "example", &[], now())
+            .await
+            .unwrap();
+        let code = store
+            .insert_code(&grant.id, &digest(index), &auth, now(), now())
+            .await
+            .unwrap();
+        db::table("mcp_authorization_codes")
+            .filter(col("id").eq(code))
+            .update(values! { expires_at: foreign_timestamp(expiry) })
+            .await
+            .unwrap();
+        let token = store
+            .insert_pair(&grant.id, None, &pair(index * 10, now()), now())
+            .await
+            .unwrap()
+            .unwrap();
+        db::table("mcp_tokens")
+            .filter(col("id").eq(token))
+            .update(values! {
+                access_expires_at: foreign_timestamp("2026-11-04 11:00:00"),
+                refresh_expires_at: foreign_timestamp(retention),
+            })
+            .await
+            .unwrap();
+
+        rows.push((registration, pending, code, digest(index * 10), keep));
+    }
+    let counts = store.prune(now(), 90).await.unwrap();
+    assert_eq!(
+        (counts.pending, counts.codes, counts.tokens, counts.clients),
+        (1, 1, 1, 1)
+    );
+    for (registration, pending, code, digest, kept) in rows {
+        assert_eq!(store.find_client(&registration).await.unwrap().is_some(), kept);
+        assert_eq!(
+            store.find_live_pending(&pending, now()).await.unwrap().is_some(),
+            kept
+        );
+        assert_eq!(store.code(code).await.unwrap().is_some(), kept);
+        assert_eq!(store.find_access(&digest).await.unwrap().is_some(), kept);
+    }
+}
+
 async fn pruning_uses_each_record_types_own_cutoff() {
     let store = laravel::resolve::<Store>().await.unwrap();
     let old = seconds(now(), -100 * 86_400);
@@ -1111,6 +1317,47 @@ macro_rules! storage_tests {
             async fn account_keys_and_client_ids_keep_their_trailing_spaces() {
                 $backend
                     .run(builder(), false, trailing_spaces_are_significant)
+                    .await;
+            }
+
+            #[tokio::test]
+            async fn revocation_honors_foreign_access_and_refresh_expiries() {
+                $backend
+                    .run(
+                        builder(),
+                        false,
+                        revoke_honors_foreign_access_and_refresh_expiry,
+                    )
+                    .await;
+            }
+
+            #[tokio::test]
+            async fn pending_and_code_expiry_uses_foreign_timestamps() {
+                $backend
+                    .run(builder(), false, |app| async move {
+                        app.scope(pending_and_code_claims_honor_foreign_expiry)
+                            .await;
+                    })
+                    .await;
+            }
+
+            #[tokio::test]
+            async fn cimd_refresh_accepts_a_foreign_metadata_timestamp() {
+                $backend
+                    .run(builder(), false, |app| async move {
+                        app.scope(cimd_replaces_metadata_written_with_a_foreign_timestamp)
+                            .await;
+                    })
+                    .await;
+            }
+
+            #[tokio::test]
+            async fn prune_compares_foreign_timestamps_chronologically() {
+                $backend
+                    .run(builder(), false, |app| async move {
+                        app.scope(prune_keeps_live_foreign_rows_and_removes_expired_ones)
+                            .await;
+                    })
                     .await;
             }
 

@@ -98,7 +98,7 @@ fn folded_chars(name: &str) -> impl Iterator<Item = char> {
 
 /// Return the longest protected name that matches a sequence of whole folded words.
 ///
-/// The entire name also matches when its fold equals the protected name with separators removed.
+/// Separators between adjacent words are ignored, including those within a protected name.
 ///
 /// ```
 /// use laravel_rust_mcp_oauth::protocol::names::lookalike_of;
@@ -107,28 +107,28 @@ fn folded_chars(name: &str) -> impl Iterator<Item = char> {
 pub fn lookalike_of(name: &str, protected: &[&str]) -> Option<String> {
     let candidate = folded_chars(name).collect::<String>();
     let words = split_words(&candidate);
-    let joined = words.concat();
     protected
         .iter()
         .filter_map(|&name| {
-            let folded = folded_chars(name).collect::<String>();
-            let protected_words = split_words(&folded);
-            if protected_words.is_empty() {
+            let folded = fold(name);
+            let length = folded.chars().count();
+            if length == 0 {
                 return None;
             }
-            let matches = words
-                .windows(protected_words.len())
-                .any(|window| window == protected_words)
-                || joined == protected_words.concat();
-            matches.then(|| {
-                (
-                    name,
-                    protected_words
-                        .iter()
-                        .map(|word| word.chars().count())
-                        .sum::<usize>(),
-                )
-            })
+            let matches = (0..words.len()).any(|start| {
+                let mut remaining = folded.as_str();
+                for word in words[start..].iter().take(length) {
+                    let Some(rest) = remaining.strip_prefix(word) else {
+                        return false;
+                    };
+                    if rest.is_empty() {
+                        return true;
+                    }
+                    remaining = rest;
+                }
+                false
+            });
+            matches.then_some((name, length))
         })
         .max_by_key(|&(_, length)| length)
         .map(|(name, _)| name.to_owned())
@@ -199,7 +199,7 @@ mod tests {
     }
 
     #[test]
-    fn matches_whole_words_or_the_entire_name_without_separators() {
+    fn matches_adjacent_whole_words_without_separators() {
         let protected = &["Claude", "OpenAI", "ChatGPT", "Cursor", "Codex", "Example Brand"];
         for (name, expected) in [
             ("Claude", "Claude"),
@@ -208,9 +208,12 @@ mod tests {
             ("Claude Helper", "Claude"),
             ("Сlaude", "Claude"),
             ("Cl aude", "Claude"),
+            ("Clau de", "Claude"),
             ("C-l-a-u-d-e", "Claude"),
             ("0penAI", "OpenAI"),
             ("Open AI", "OpenAI"),
+            ("Open AI Helper", "OpenAI"),
+            ("Chat GPT Plus", "ChatGPT"),
             ("ChatGPT Plus", "ChatGPT"),
             ("A Helper for Example—Brand", "Example Brand"),
         ] {
@@ -222,7 +225,7 @@ mod tests {
             "Chatter",
             "Cursory Notes",
             "Codexa",
-            "Open AI Helper",
+            "Open Helpful AI",
             "Examples Branding",
         ] {
             assert_eq!(lookalike_of(name, protected), None, "{name}");

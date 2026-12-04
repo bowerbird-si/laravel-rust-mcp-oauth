@@ -22,7 +22,7 @@ test names are listed in `docs/security.md` once they exist.
 
 | Threat | Rule |
 | --- | --- |
-| Consent phishing: an app named "Claude" that isn't | The selected HTTPS callback must be tied to a known client for verification. A known registration with a local callback gets a local-program prompt that shows the claimed name. Unreviewed names get a cancel warning when folded whole words match a protected name or the entire folded names match with separators removed. Each connection requires approval |
+| Consent phishing: an app named "Claude" that isn't | The selected HTTPS callback must be tied to a known client for verification. A known registration with a local callback gets a local-program prompt that shows the claimed name. Unreviewed names get a cancel warning when a run of adjacent folded whole words matches a protected name after separators are removed. Each connection requires approval |
 | Code interception | PKCE S256 required; `plain` and missing challenges refused; verifier length and alphabet checked; codes bound to client, redirect URI, challenge, resource and scopes |
 | Code replay | Codes are single use; a second use revokes every token issued from the code |
 | Brute force of a verifier | A code is spent by its first exchange attempt, right or wrong; codes live five minutes |
@@ -44,7 +44,8 @@ test names are listed in `docs/security.md` once they exist.
 | Secrets in logs | Tokens, codes and verifiers are redacted in debug output. Every callback `Location` header is marked sensitive, including errors and denials that carry state |
 | Suspended or deleted user keeps access | `can_use` on every protected request; `revoke_all` for suspension, password changes and deletion; token, grant and user read from the writer, so a lagging replica can't resurrect them |
 | A disconnected client keeps a sibling token | Revoking a live token issued to the supplied client revokes the whole grant |
-| Revocation with an absent or mismatched client ID or a stale token | The endpoint requires a client ID and verifies ownership, expiry and revocation state before ending a grant. Unknown, expired, revoked and other clients' tokens leave grants unchanged |
+| Revocation with an absent, blank or mismatched client ID or a stale token | The endpoint requires a nonblank client ID and verifies ownership, expiry and revocation state before ending a grant. Unknown, expired, revoked and other clients' tokens leave grants unchanged |
+| Mixed timestamp formats in a shared SQLite database skip revocation or cause early pruning | Credential decisions and prune cutoffs compare decoded instants. SQLite acquires its writer lock before claims and pruning. |
 | A known client's callback hidden among others in a DCR registration | "Verified" is decided from the selected redirect URI, not from the registration as a whole |
 | A stale CIMD document keeps a removed callback alive | A permanent failure or a callback removal writes a marker with no callbacks, even when no row exists. On a successful fetch that conflicts with a concurrent write, reconciliation locks the client row and keeps only callbacks shared by both versions, using exact string equality. An empty intersection becomes a marker and an existing marker stays in place. These rules apply under any cache store. Transient failures and lock contention use only copies within the stale limit at the fallback decision |
 | Unauthenticated CIMD requests leave unused registrations and markers in storage | Daily pruning removes CIMD rows once their metadata is older than the cache and maximum stale periods combined. The client lock protects the final check for grants and unexpired pending approvals |

@@ -312,8 +312,8 @@ pub struct ApprovalView {
   if you just started it yourself.” The view puts the known client's name in `app.claimed_name`.
 - **Lookalike** means an unreviewed app's name matches a known client or a protected name ("Anthropic",
   "OpenAI", and the app's own list). The page tells the person to cancel. After NFKC and a
-  confusables fold, a match requires the protected name as a contiguous sequence of whole words or
-  equality of the entire names with separators removed.
+  confusables fold, adjacent whole words match if joining them without separators yields the protected
+  name folded the same way. For example, “Open AI Helper” matches “OpenAI.”
 - The page sends `Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options: DENY`,
   `Cache-Control: private, no-store` and `Referrer-Policy: same-origin`.
 - `decision=approve` consumes the pending approval atomically, creates or reuses the grant for the same
@@ -363,11 +363,12 @@ Refresh rotation, per refresh token: `active` → used → `rotated` → after t
   detection, even if it has a successor and would otherwise qualify for the retry window.
 - A code used twice revokes every token issued from it.
 
-`POST /oauth/revoke` requires form fields `client_id` and `token`. A missing field returns
-`400 invalid_request`. A live access or refresh token issued to that client revokes the token's **whole
-grant** and returns `200 {}`. Unknown, expired and revoked tokens, and tokens issued to a different
-client, also return `200 {}` and leave the grant unchanged. This endpoint uses its own per-address
-`tokens_per_minute` limit and responds with `429` and `Retry-After` when the limit is reached.
+`POST /oauth/revoke` requires form fields `client_id` and `token`. Missing fields and an empty or
+whitespace-only `client_id` return `400 invalid_request`. A live access or refresh token issued to that
+client revokes the token's **whole grant** and returns `200 {}`. Unknown, expired and revoked tokens,
+and tokens issued to a different client, also return `200 {}` and leave the grant unchanged. This
+endpoint uses its own per-address `tokens_per_minute` limit and responds with `429` and `Retry-After`
+when the limit is reached.
 
 ## Configuration
 
@@ -411,12 +412,15 @@ version.
   stored.
 - A token row holds an access hash, an optional refresh hash, both expiries, `rotated_at`,
   `replaced_by_id` and `revoked_at`.
-- Codes, refresh tokens and pending approvals are claimed with a conditional `UPDATE … WHERE` whose
-  affected-row count decides, in the same transaction as what they produce. This works on PostgreSQL,
-  MySQL and SQLite.
-- CIMD reconciliation locks the current client row through the callback and timestamp update.
-  SQLite uses its write transaction for exclusion. Pruning locks eligible client rows and rechecks
-  for grants and unexpired pending approvals before deleting them.
+- Codes, refresh tokens and pending approvals are read and claimed under a lock in the same
+  transaction as what they produce. PostgreSQL and MySQL use row locks. SQLite takes its writer
+  lock before reading rows it may claim.
+- The store compares decoded UTC timestamps for credential checks, usage throttling and CIMD
+  reconciliation. The client row stays locked through the CIMD check and update. SQLite accepts mixed
+  timestamp formats from shared writers, including `YYYY-MM-DD HH:MM:SS` and RFC 3339.
+- Pruning compares decoded timestamps in batches and rechecks candidates under lock before deletion.
+  It also checks for grants and any pending approvals left after the expiry sweep before deleting
+  a client.
 - Each set of tables serves exactly one protected resource. RFC 8707 is checked at the authorization
   and token endpoints. The table set binds stored tokens to that resource. Use different
   `table_prefix` values for applications with different resources. Changing `resource_path` keeps

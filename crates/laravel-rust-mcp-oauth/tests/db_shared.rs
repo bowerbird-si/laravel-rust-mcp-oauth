@@ -10,6 +10,7 @@ use laravel::db::{self, col};
 use laravel::hash::PasswordHash;
 use laravel::http::Json;
 use laravel::testing::{MakesConsoleRequests, MakesHttpRequests, TestResponse};
+use laravel_rust_mcp_oauth::store::Store;
 use laravel_rust_mcp_oauth::{McpAuthenticate, McpGrant, McpOAuth, McpOAuthServiceProvider, McpUser};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -21,7 +22,8 @@ const ACCOUNT: i64 = 42;
 const ACCESS: &str = "acme_at_example_external_access";
 const REFRESH: &str = "acme_rt_example_external_refresh";
 const CREATED: &str = "2026-12-04 11:00:00";
-const EXPIRES: &str = "2026-12-05 12:00:00";
+const RECENT_USE: &str = "2026-12-04 11:59:00";
+const EXPIRES: &str = "2026-12-04 13:00:00";
 
 #[derive(Clone)]
 struct User(i64);
@@ -156,7 +158,7 @@ async fn install_external_schema() {
     }
 }
 
-async fn seed_external_grant() {
+async fn seed_external_grant(expires: &str) {
     let access_hash = external_digest(ACCESS);
     let refresh_hash = external_digest(REFRESH);
     db::query!("INSERT INTO users (id) VALUES ({ACCOUNT})")
@@ -165,18 +167,18 @@ async fn seed_external_grant() {
         .unwrap();
     db::query!(
         "INSERT INTO acme_oauth_clients
-         (id, client_id, registration, name, redirect_uris, family, created_at, updated_at)
+         (id, client_id, registration, name, redirect_uris, family, created_at, updated_at, last_used_at)
          VALUES ({CLIENT_ULID}, {CLIENT_ID}, 'dcr', 'Acme', '[\"https://client.example/callback\"]',
-                 'acme', {CREATED}, {CREATED})"
+                 'acme', {CREATED}, {CREATED}, {RECENT_USE})"
     )
     .insert()
     .await
     .unwrap();
     db::query!(
         "INSERT INTO acme_grants
-         (id, mcp_oauth_client_id, user_id, scopes, family, created_at, updated_at)
+         (id, mcp_oauth_client_id, user_id, scopes, family, created_at, updated_at, last_used_at)
          VALUES ({GRANT_ULID}, {CLIENT_ULID}, {ACCOUNT}, '[\"mcp\",\"offline_access\"]',
-                 'acme', {CREATED}, {CREATED})"
+                 'acme', {CREATED}, {CREATED}, {RECENT_USE})"
     )
     .insert()
     .await
@@ -185,7 +187,7 @@ async fn seed_external_grant() {
         "INSERT INTO acme_tokens
          (id, mcp_grant_id, access_hash, access_expires_at, refresh_hash, refresh_expires_at,
           created_at, updated_at)
-         VALUES (1, {GRANT_ULID}, {access_hash}, {EXPIRES}, {refresh_hash}, {EXPIRES}, {CREATED}, {CREATED})"
+         VALUES (1, {GRANT_ULID}, {access_hash}, {expires}, {refresh_hash}, {expires}, {CREATED}, {CREATED})"
     )
     .insert()
     .await
@@ -219,8 +221,7 @@ async fn assert_grant_revoked(grant: &str, at: Timestamp) {
     );
 }
 
-#[tokio::test]
-async fn php_style_tables_support_route_authentication_rotation_replay_and_revocation() {
+async fn application_with_external_grant(expires: &str) -> Application {
     let app = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_env("DATABASE_URL", "sqlite::memory:")
@@ -245,20 +246,41 @@ async fn php_style_tables_support_route_authentication_rotation_replay_and_revoc
             });
         })
         .create();
-    let rotation: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
-    app.travel_to(rotation);
+    app.travel_to("2026-12-04T12:00:00Z".parse::<Timestamp>().unwrap());
     app.scope(async || {
         install_external_schema().await;
-        seed_external_grant().await;
+        seed_external_grant(expires).await;
     })
     .await;
     app.command("migrate --force").await.assert_successful();
+    app
+}
+
+#[tokio::test]
+async fn php_style_tables_support_route_authentication_rotation_replay_and_revocation() {
+    let expired = application_with_external_grant("2026-12-04 11:30:00").await;
+    expired.post("/mcp").token(ACCESS).await.assert_unauthorized();
+    refresh(&expired, REFRESH)
+        .await
+        .assert_status(400)
+        .assert_json_path("error", "invalid_grant");
+
+    let app = application_with_external_grant(EXPIRES).await;
+    let rotation: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
 
     app.post("/mcp")
         .token(ACCESS)
         .await
         .assert_ok()
         .assert_exact_json(json!({ "grant": GRANT_ULID, "user": ACCOUNT }));
+    app.scope(async || {
+        let store = laravel::resolve::<Store>().await.unwrap();
+        let connections = store.connections(&ACCOUNT.to_string()).await.unwrap();
+        let recent = "2026-12-04T11:59:00Z".parse::<Timestamp>().unwrap();
+        assert_eq!(connections[0].grant.last_used_at, Some(recent));
+        assert_eq!(connections[0].client.last_used_at, Some(recent));
+    })
+    .await;
     let response = refresh(&app, REFRESH).await;
     response
         .assert_ok()

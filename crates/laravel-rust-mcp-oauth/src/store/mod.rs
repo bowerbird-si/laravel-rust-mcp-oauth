@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use jiff::{SignedDuration, Timestamp};
 use laravel::auth::{Authenticatable, UserProvider};
-use laravel::db::{self, Builder, Expr, IntoExpr, Json, Values, any, col, exists, values};
+use laravel::db::{self, Builder, Expr, FromRow, IntoExpr, Json, Values, any, col, exists, values};
 use laravel::event;
 
 use crate::config::McpOAuthConfig;
@@ -123,30 +123,17 @@ impl Store {
                 .table(CLIENT)
                 .filter(col("client_id").eq(id))
                 .filter(col("registration").eq("cimd"));
-            // Try the write before reading. SQLite acquires its write lock here even on a miss.
-            let written = if let Some(client) = observed {
-                let row = client_row.clone().filter(col("id").eq(client.id.as_str()));
-                let row = if let Some(fetched) = client.metadata_fetched_at {
-                    row.filter(col("metadata_fetched_at").eq(fetched))
-                } else {
-                    row.filter(col("metadata_fetched_at").is_null())
-                };
-                row.update(values! {
-                    name: metadata.name.as_deref(),
-                    client_uri: metadata.client_uri.as_deref(),
-                    logo_uri: metadata.logo_uri.as_deref(),
-                    redirect_uris: Json(&metadata.redirect_uris),
-                    family: metadata.family.as_str(),
-                    metadata_fetched_at: next_metadata_version(client.metadata_fetched_at, now)?,
-                    updated_at: now,
-                })
-                .await?
+            // Establish the write lock before reading. SQLite has no SELECT FOR UPDATE.
+            if observed.is_some() {
+                Self::lock_sqlite_row(&client_row).await?;
             } else {
                 let row = client_values(metadata, "cimd", now)
                     .set("id", laravel::str::ulid().to_string())
                     .set("metadata_fetched_at", now);
-                self.table(CLIENT).insert_or_ignore(row).await?
-            };
+                if self.table(CLIENT).insert_or_ignore(row).await? != 0 {
+                    return client_row.first().await;
+                }
+            }
 
             let mut current = client_row
                 .clone()
@@ -154,12 +141,27 @@ impl Store {
                 .first::<Client>()
                 .await?
                 .filter(|client| client.client_id == id);
-            if written != 0 {
-                return Ok(current);
-            }
-            if let Some(client) = current.as_mut()
-                && !client.redirect_uris.is_empty()
-            {
+            if let Some(client) = current.as_mut() {
+                if observed.is_some_and(|previous| {
+                    client.id == previous.id && client.metadata_fetched_at == previous.metadata_fetched_at
+                }) {
+                    client_row
+                        .clone()
+                        .update(values! {
+                            name: metadata.name.as_deref(),
+                            client_uri: metadata.client_uri.as_deref(),
+                            logo_uri: metadata.logo_uri.as_deref(),
+                            redirect_uris: Json(&metadata.redirect_uris),
+                            family: metadata.family.as_str(),
+                            metadata_fetched_at: next_metadata_version(client.metadata_fetched_at, now)?,
+                            updated_at: now,
+                        })
+                        .await?;
+                    return client_row.first().await;
+                }
+                if client.redirect_uris.is_empty() {
+                    return Ok(current);
+                }
                 client
                     .redirect_uris
                     .retain(|uri| metadata.redirect_uris.contains(uri));
@@ -396,27 +398,44 @@ impl Store {
         now: Timestamp,
     ) -> Result<()> {
         let hash = digest.as_str();
-        let live_token = self.table(TOKEN).filter(col("revoked_at").is_null()).filter(any([
-            col("access_hash").eq(hash) & col("access_expires_at").gt(now),
-            col("refresh_hash").eq(hash) & col("refresh_expires_at").gt(now),
-        ]));
-        let Some(token) = live_token.clone().first::<Token>().await? else {
+        let matching = self
+            .table(TOKEN)
+            .filter(any([col("access_hash").eq(hash), col("refresh_hash").eq(hash)]))
+            .select(["id", "mcp_grant_id"]);
+        let Some((id, grant_id)) = matching.first::<(i64, String)>().await? else {
             return Ok(());
         };
         Ok(db::transaction(async |_| {
             let grant = self
-                .active_grant(&token.grant_id)
+                .active_grant(&grant_id)
                 .filter(col("mcp_oauth_client_id").eq(client));
-            if Self::lock_grant(grant.clone()).await?.is_some()
-                && live_token
-                    .filter(col("id").eq(token.id))
-                    .select(["id"])
-                    .lock_for_update()
-                    .first::<i64>()
-                    .await?
-                    .is_some()
+            if Self::lock_grant(grant.clone()).await?.is_none() {
+                return Ok(());
+            }
+            let token = self
+                .row(TOKEN, id)
+                .select([
+                    "revoked_at",
+                    "access_hash",
+                    "access_expires_at",
+                    "refresh_hash",
+                    "refresh_expires_at",
+                ])
+                .lock_for_update()
+                .first::<(
+                    Option<Timestamp>,
+                    String,
+                    Timestamp,
+                    Option<String>,
+                    Option<Timestamp>,
+                )>()
+                .await?;
+            if let Some((None, access, access_expires, refresh, refresh_expires)) = token
+                && ((access == hash && access_expires > now)
+                    || (refresh.as_deref() == Some(hash)
+                        && refresh_expires.is_some_and(|expiry| expiry > now)))
             {
-                self.revoke_one(grant, &token.grant_id, RevocationReason::User, now)
+                self.revoke_one(grant, &grant_id, RevocationReason::User, now)
                     .await?;
             }
             Ok(())
@@ -476,9 +495,9 @@ impl Store {
     pub async fn find_live_pending(&self, id: &str, now: Timestamp) -> Result<Option<Pending>> {
         Ok(self
             .row(PENDING, id)
-            .filter(col("expires_at").gt(now))
-            .first()
-            .await?)
+            .first::<Pending>()
+            .await?
+            .filter(|pending| pending.expires_at > now))
     }
 
     /// Claim a pending approval and either record denial or issue its grant and code.
@@ -494,19 +513,18 @@ impl Store {
     ) -> Result<Option<PendingDecision>> {
         Ok(db::transaction(async |_| {
             let row = self.row(PENDING, id);
-            if row
+            Self::lock_sqlite_row(&row).await?;
+            let Some(mut pending) = row
                 .clone()
-                .filter(col("expires_at").gt(now))
-                .update(values! { expires_at: now })
-                .await?
-                == 0
-            {
-                return Ok(None);
-            }
-            let pending = row
+                .lock_for_update()
                 .first::<Pending>()
                 .await?
-                .ok_or_else(|| laravel::Error::msg("the claimed OAuth approval disappeared"))?;
+                .filter(|pending| pending.expires_at > now)
+            else {
+                return Ok(None);
+            };
+            row.update(values! { expires_at: now }).await?;
+            pending.expires_at = now;
             let client = self
                 .row(CLIENT, pending.client_id.as_str())
                 .lock_for_update()
@@ -600,20 +618,17 @@ impl Store {
     ) -> Result<CodeExchange> {
         Ok(db::transaction(async |_| {
             let row = self.table(CODE).filter(col("code_hash").eq(hash.as_str()));
-            let won = row
-                .clone()
-                .filter(col("used_at").is_null())
-                .update(values! { used_at: now, updated_at: now })
-                .await?
-                == 1;
-            let Some(code) = row.lock_for_update().first::<Code>().await? else {
+            Self::lock_sqlite_row(&row).await?;
+            let Some(mut code) = row.clone().lock_for_update().first::<Code>().await? else {
                 return Ok(CodeExchange::Missing);
             };
-            if !won {
+            if code.used_at.is_some() {
                 self.lock_active_grant(&code.grant_id).await?;
                 self.revoke_code_token_rows(code.id, now).await?;
                 return Ok(CodeExchange::Replayed);
             }
+            row.update(values! { used_at: now, updated_at: now }).await?;
+            code.used_at = Some(now);
             if code.expires_at <= now {
                 return Ok(CodeExchange::Rejected);
             }
@@ -717,7 +732,7 @@ impl Store {
     }
 
     async fn lock_grant(query: Builder) -> laravel::Result<Option<Grant>> {
-        query.update(values! { id: col("id") }).await?;
+        Self::lock_sqlite_row(&query).await?;
         query.lock_for_update().first().await
     }
 
@@ -779,15 +794,7 @@ impl Store {
             } else if token.revoked_at.is_some() {
                 return self.replay(&token, now).await;
             } else {
-                let won = row
-                    .clone()
-                    .filter(col("rotated_at").is_null())
-                    .filter(col("revoked_at").is_null())
-                    .update(values! { rotated_at: now, revoked_at: now })
-                    .await?;
-                if won == 0 {
-                    return Ok(RefreshExchange::Contended);
-                }
+                row.update(values! { rotated_at: now, revoked_at: now }).await?;
             }
 
             let id = self
@@ -804,16 +811,20 @@ impl Store {
         let Some(id) = token.replaced_by_id else {
             return Ok(false);
         };
-        // updated_at equals created_at until first access use. This retains the shared schema.
-        let query = self
+        // Equal decoded timestamps mean the successor has not yet been used.
+        let row = self
             .row(TOKEN, id)
-            .filter(col("mcp_grant_id").eq(token.grant_id.as_str()))
-            .filter(col("rotated_at").is_null())
-            .filter(any([
-                col("updated_at").is_null(),
-                col("updated_at").eq(col("created_at")),
-            ]));
-        Ok(self.revoke_matching(query, now).await? == 1)
+            .filter(col("mcp_grant_id").eq(token.grant_id.as_str()));
+        let Some(successor) = row.clone().lock_for_update().first::<Token>().await? else {
+            return Ok(false);
+        };
+        if successor.revoked_at.is_some()
+            || successor.rotated_at.is_some()
+            || (successor.updated_at.is_some() && successor.updated_at != successor.created_at)
+        {
+            return Ok(false);
+        }
+        Ok(self.revoke_matching(row, now).await? == 1)
     }
 
     async fn replay(&self, token: &Token, now: Timestamp) -> laravel::Result<RefreshExchange> {
@@ -838,64 +849,86 @@ impl Store {
     /// successor as used even when it occurs in the same second as issuance.
     pub async fn touch_access(&self, token: &Token, now: Timestamp) -> Result<bool> {
         let cutoff = usage_cutoff(now);
-        let last_used = token.updated_at.map(|updated| {
-            token
-                .created_at
-                .filter(|created| updated.duration_since(*created) == SignedDuration::from_secs(1))
-                .unwrap_or(updated)
-        });
-        if token.updated_at != token.created_at && last_used.is_some_and(|last| last > cutoff) {
-            return Ok(self
-                .active_access(token.id, now)
+        let query = self.row(TOKEN, token.id);
+        if !access_touch_due(token, cutoff) {
+            // Read the token and grant status in the same writer snapshot without taking a write lock.
+            let current = query
+                .clone()
                 .filter(exists(self.active_grant(&token.grant_id)))
-                .exists()
-                .await?);
-        }
-        let client = db::transaction(async |_| {
-            let Some(grant) = self.lock_active_grant(&token.grant_id).await? else {
-                return Ok(None);
+                .first::<Token>()
+                .await?;
+            let Some(current) = current.filter(|current| access_is_live(current, now)) else {
+                return Ok(false);
             };
-            let query = self.active_access(token.id, now);
-            let Some(current) = query.clone().lock_for_update().first::<Token>().await? else {
-                return Ok(None);
-            };
-            let first = current.updated_at.is_none() || current.updated_at == current.created_at;
-            if first || current.updated_at.is_some_and(|last| last <= cutoff) {
-                let mark = current.created_at.map_or(now, |created| {
-                    now.max(
-                        created
-                            .saturating_add(SignedDuration::from_secs(1))
-                            .unwrap_or(Timestamp::MAX),
-                    )
-                });
-                query.update(values! { updated_at: mark }).await?;
+            if !access_touch_due(&current, cutoff) {
+                return Ok(true);
             }
-            self.touch_usage(GRANT, &grant.id, now).await?;
-            Ok(Some(grant.client_id))
+        }
+
+        let (live, client) = db::transaction(async |_| {
+            let Some(grant) = self.lock_active_grant(&token.grant_id).await? else {
+                return Ok((false, None));
+            };
+            let current = query.clone().lock_for_update().first::<Token>().await?;
+            let Some(current) = current.filter(|current| access_is_live(current, now)) else {
+                return Ok((false, None));
+            };
+            if !access_touch_due(&current, cutoff) {
+                return Ok((true, None));
+            }
+            let mark = current.created_at.map_or(now, |created| {
+                now.max(
+                    created
+                        .saturating_add(SignedDuration::from_secs(1))
+                        .unwrap_or(Timestamp::MAX),
+                )
+            });
+            query.update(values! { updated_at: mark }).await?;
+            if grant.last_used_at.is_none_or(|last| last <= cutoff) {
+                self.row(GRANT, &grant.id)
+                    .update(values! { last_used_at: now, updated_at: now })
+                    .await?;
+            }
+            Ok((true, Some(grant.client_id)))
         })
         .await?;
-        let Some(client) = client else {
-            return Ok(false);
-        };
         // Approvals lock the client before the grant, so update the client after releasing the grant.
-        self.touch_usage(CLIENT, &client, now).await?;
-        Ok(true)
-    }
-
-    fn active_access(&self, id: i64, now: Timestamp) -> Builder {
-        self.row(TOKEN, id)
-            .filter(col("revoked_at").is_null())
-            .filter(col("access_expires_at").gt(now))
+        if let Some(client) = client {
+            self.touch_usage(CLIENT, &client, now).await?;
+        }
+        Ok(live)
     }
 
     async fn touch_usage(&self, suffix: &str, id: &str, now: Timestamp) -> laravel::Result<()> {
-        self.row(suffix, id)
-            .filter(any([
-                col("last_used_at").is_null(),
-                col("last_used_at").le(usage_cutoff(now)),
-            ]))
-            .update(values! { last_used_at: now, updated_at: now })
+        db::transaction(async |_| {
+            let row = self.row(suffix, id);
+            Self::lock_sqlite_row(&row).await?;
+            Self::touch_usage_row(row, now).await
+        })
+        .await
+    }
+
+    async fn touch_usage_row(row: Builder, now: Timestamp) -> laravel::Result<()> {
+        let last_used = row
+            .clone()
+            .select(["last_used_at"])
+            .lock_for_update()
+            .first::<Option<Timestamp>>()
             .await?;
+        if last_used.is_some_and(|last| last.is_none_or(|last| last <= usage_cutoff(now))) {
+            row.update(values! { last_used_at: now, updated_at: now }).await?;
+        }
+        Ok(())
+    }
+
+    async fn lock_sqlite_row(row: &Builder) -> laravel::Result<()> {
+        if db::default_connection()?.driver() == db::Driver::Sqlite {
+            // Even a write matching no rows takes the transaction's SQLite writer lock.
+            row.clone()
+                .filter(col("id").is_null())
+                .update(values! { id: col("id") })
+                .await?;
+        }
         Ok(())
     }
 
@@ -923,78 +956,86 @@ impl Store {
         let cutoff = days_before(now, 30);
         let cimd_cutoff = now.saturating_sub(self.cimd_retention).unwrap_or(Timestamp::MIN);
         Ok(db::transaction_with_attempts(3, async |_| {
-            let pending = self
-                .table(PENDING)
-                .filter(col("expires_at").le(now))
-                .delete()
-                .await?;
-            let codes = self
-                .table(CODE)
-                .filter(col("expires_at").le(now))
-                .delete()
-                .await?;
-            let tokens = self
-                .table(TOKEN)
-                .filter(col("access_expires_at").le(cutoff))
-                .filter(any([
-                    col("refresh_expires_at").is_null(),
-                    col("refresh_expires_at").le(cutoff),
-                ]))
-                .delete()
-                .await?;
-            let grant_query = self
-                .table(GRANT)
-                .filter(col("revoked_at").le(days_before(now, retention_days)));
-            grant_query.update(values! { id: col("id") }).await?;
-            let ids = grant_query
-                .clone()
-                .select(["id"])
-                .lock_for_update()
-                .get::<String>()
-                .await?;
-            let grants = grant_query.delete().await?;
-            for grant_id in ids {
-                db::after_commit(move || {
-                    event::dispatch(GrantRevoked {
-                        grant_id,
-                        reason: RevocationReason::Prune,
-                    })
-                })
-                .await?;
-            }
+            let pending_rows = self.table(PENDING);
+            // Acquire SQLite's write lock before scanning rows that may be deleted.
+            Self::lock_sqlite_row(&pending_rows).await?;
+            let pending = prune_batches(
+                &pending_rows,
+                ["id", "expires_at"],
+                |(id, expiry): (String, Timestamp)| (id, expiry <= now),
+                async |_| Ok(()),
+            )
+            .await?;
+            let codes = prune_batches(
+                &self.table(CODE),
+                ["id", "expires_at"],
+                |(id, expiry): (i64, Timestamp)| (id, expiry <= now),
+                async |_| Ok(()),
+            )
+            .await?;
+            let tokens = prune_batches(
+                &self.table(TOKEN),
+                ["id", "access_expires_at", "refresh_expires_at"],
+                |(id, access, refresh): (i64, Timestamp, Option<Timestamp>)| {
+                    (
+                        id,
+                        access <= cutoff && refresh.is_none_or(|expires| expires <= cutoff),
+                    )
+                },
+                async |_| Ok(()),
+            )
+            .await?;
+            let grant_cutoff = days_before(now, retention_days);
+            let grants = prune_batches(
+                &self.table(GRANT).filter(col("revoked_at").is_not_null()),
+                ["id", "revoked_at"],
+                |(id, revoked): (String, Timestamp)| (id, revoked <= grant_cutoff),
+                async |ids| {
+                    for grant_id in ids {
+                        let grant_id = grant_id.clone();
+                        db::after_commit(move || {
+                            event::dispatch(GrantRevoked {
+                                grant_id,
+                                reason: RevocationReason::Prune,
+                            })
+                        })
+                        .await?;
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+
             let client_id = format!("{}.id", self.name(CLIENT));
             let grants_for_client = self
                 .table(GRANT)
                 .filter(col("mcp_oauth_client_id").eq(col(&client_id)));
-            let live_pending_for_client = self
-                .table(PENDING)
-                .filter(col("mcp_oauth_client_id").eq(col(client_id)))
-                .filter(col("expires_at").gt(now));
+            let pending_for_client = pending_rows.filter(col("mcp_oauth_client_id").eq(col(client_id)));
+            // The sweep already removed expired requests. A pending row created during the
+            // sweep keeps its client until a later sweep can check that row's expiry.
             let unused_clients = self
                 .table(CLIENT)
-                .filter(any([
-                    col("registration").eq("dcr") & col("created_at").le(cutoff),
-                    col("registration").eq("cimd") & col("metadata_fetched_at").lt(cimd_cutoff),
-                ]))
                 .filter(!exists(grants_for_client))
-                .filter(!exists(live_pending_for_client));
-            // A grant or pending approval may appear while we wait for the client lock.
-            // Recheck both in the DELETE after acquiring the locks.
-            let ids = unused_clients
-                .clone()
-                .select(["id"])
-                .order_by(col("id").asc())
-                .lock_for_update()
-                .get::<String>()
-                .await?;
-            let mut clients = 0;
-            for batch in ids.chunks(500) {
-                clients += unused_clients
-                    .clone()
-                    .filter(col("id").is_in(batch.iter().map(String::as_str)))
-                    .delete()
-                    .await?;
-            }
+                .filter(!exists(pending_for_client));
+            let clients = prune_batches(
+                &unused_clients,
+                ["id", "registration", "created_at", "metadata_fetched_at"],
+                |(id, registration, created, fetched): (
+                    String,
+                    String,
+                    Option<Timestamp>,
+                    Option<Timestamp>,
+                )| {
+                    let stale = match registration.as_str() {
+                        "dcr" => created.is_some_and(|time| time <= cutoff),
+                        "cimd" => fetched.is_some_and(|time| time < cimd_cutoff),
+                        _ => false,
+                    };
+                    (id, stale)
+                },
+                async |_| Ok(()),
+            )
+            .await?;
             Ok(Pruned {
                 pending,
                 codes,
@@ -1005,6 +1046,80 @@ impl Store {
         })
         .await?)
     }
+}
+
+/// Check decoded times in keyset batches, then lock and recheck the deletion candidates.
+async fn prune_batches<Id, Row, const N: usize>(
+    query: &Builder,
+    columns: [&str; N],
+    inspect: impl Fn(Row) -> (Id, bool),
+    mut after_delete: impl AsyncFnMut(&[Id]) -> laravel::Result<()>,
+) -> laravel::Result<u64>
+where
+    Row: FromRow + Send,
+    Id: Clone + IntoExpr + Send + Sync,
+{
+    let rows = query.clone().select(columns).order_by(col("id").asc());
+    let mut after = None;
+    let mut count = 0;
+    loop {
+        let page = match after.take() {
+            Some(id) => rows.clone().filter(col("id").gt(id)),
+            None => rows.clone(),
+        };
+        let page = page.limit(500).get::<Row>().await?;
+        if page.is_empty() {
+            return Ok(count);
+        }
+        let mut candidates = Vec::new();
+        for row in page {
+            let (id, expired) = inspect(row);
+            after = Some(id.clone());
+            if expired {
+                candidates.push(id);
+            }
+        }
+        if candidates.is_empty() {
+            continue;
+        }
+        let locked = rows
+            .clone()
+            .filter(col("id").is_in(candidates))
+            .lock_for_update()
+            .get::<Row>()
+            .await?;
+        let expired: Vec<_> = locked
+            .into_iter()
+            .map(&inspect)
+            .filter_map(|(id, expired)| expired.then_some(id))
+            .collect();
+        if !expired.is_empty() {
+            count += query
+                .clone()
+                .filter(col("id").is_in(expired.iter().cloned()))
+                .delete()
+                .await?;
+            after_delete(&expired).await?;
+        }
+    }
+}
+
+fn access_is_live(token: &Token, now: Timestamp) -> bool {
+    token.revoked_at.is_none() && token.access_expires_at > now
+}
+
+fn access_touch_due(token: &Token, cutoff: Timestamp) -> bool {
+    if token.created_at == token.updated_at {
+        return true;
+    }
+    token.updated_at.is_none_or(|updated| {
+        // First use may have advanced the mark one second to distinguish it from issuance.
+        let last_used = token
+            .created_at
+            .filter(|created| updated.duration_since(*created) == SignedDuration::from_secs(1))
+            .unwrap_or(updated);
+        last_used <= cutoff
+    })
 }
 
 fn usage_cutoff(now: Timestamp) -> Timestamp {
