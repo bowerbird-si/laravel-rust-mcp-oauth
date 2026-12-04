@@ -15,11 +15,7 @@ use crate::store::{Grant, Store};
 laravel::db::migrations!(fn migrations = "database/migrations");
 
 use crate::hooks::{Hook, Hooks};
-
-#[cfg(feature = "dev-http")]
 use crate::protocol::known_clients::KnownClient;
-
-#[cfg(feature = "dev-http")]
 use crate::{
     clients::ClientRegistry,
     fetch::FakeDocuments,
@@ -39,11 +35,8 @@ pub struct McpOAuthServiceProvider<P: UserProvider> {
     can_use: Option<Hook<P::User, bool>>,
     register_url: Option<String>,
     on_grant: Option<Hook<Grant, ()>>,
-    #[cfg(feature = "dev-http")]
     known_clients: Vec<KnownClient>,
-    #[cfg(feature = "dev-http")]
     documents: Option<FakeDocuments>,
-    #[cfg(feature = "dev-http")]
     page: PageSettings<P::User>,
     integer_user_ids: bool,
 }
@@ -56,11 +49,8 @@ impl<P: UserProvider> Default for McpOAuthServiceProvider<P> {
             can_use: None,
             register_url: None,
             on_grant: None,
-            #[cfg(feature = "dev-http")]
             known_clients: Vec::new(),
-            #[cfg(feature = "dev-http")]
             documents: None,
-            #[cfg(feature = "dev-http")]
             page: PageSettings {
                 display_account: None,
                 scope_labels: Default::default(),
@@ -119,7 +109,6 @@ impl<P: UserProvider> McpOAuthServiceProvider<P> {
     }
 
     /// Add a trusted client registration.
-    #[cfg(feature = "dev-http")]
     #[must_use]
     pub fn known_client(mut self, client: KnownClient) -> Self {
         self.known_clients.push(client);
@@ -132,7 +121,6 @@ impl<P: UserProvider> McpOAuthServiceProvider<P> {
     /// let provider = McpOAuthServiceProvider::<Users>::new()
     ///     .with_documents(FakeDocuments::default());
     /// ```
-    #[cfg(feature = "dev-http")]
     #[must_use]
     pub fn with_documents(mut self, documents: FakeDocuments) -> Self {
         self.documents = Some(documents);
@@ -144,7 +132,6 @@ impl<P: UserProvider> McpOAuthServiceProvider<P> {
     /// ```ignore
     /// provider.user_display(|user| UserDisplay { name: user.name.clone(), email: user.email.clone() });
     /// ```
-    #[cfg(feature = "dev-http")]
     #[must_use]
     pub fn user_display(mut self, display: impl Fn(&P::User) -> UserDisplay + Send + Sync + 'static) -> Self {
         self.page.display_account = Some(Arc::new(display));
@@ -152,7 +139,6 @@ impl<P: UserProvider> McpOAuthServiceProvider<P> {
     }
 
     /// Set the wording displayed for a scope on the approval page.
-    #[cfg(feature = "dev-http")]
     #[must_use]
     pub fn scope_label(mut self, scope: impl Into<String>, label: impl Into<String>) -> Self {
         self.page.scope_labels.insert(scope.into(), label.into());
@@ -160,7 +146,6 @@ impl<P: UserProvider> McpOAuthServiceProvider<P> {
     }
 
     /// Include an application-specific brand in lookalike detection.
-    #[cfg(feature = "dev-http")]
     #[must_use]
     pub fn protect_name(mut self, name: impl Into<String>) -> Self {
         self.page.protected_names.push(name.into());
@@ -184,7 +169,6 @@ impl<P: UserProvider> ServiceProvider for McpOAuthServiceProvider<P> {
         let config = app.config().section::<McpOAuthConfig>();
         let migrate = config.migrations;
         let schedule = config.schedule_prune;
-        #[cfg(feature = "dev-http")]
         let config = config.clone();
         let integers = self.integer_user_ids;
         let hooks = Hooks::<P::User> {
@@ -205,9 +189,7 @@ impl<P: UserProvider> ServiceProvider for McpOAuthServiceProvider<P> {
                 store
             })
         });
-        #[cfg(feature = "dev-guard")]
         app.singleton(|_: Container| async { Ok(crate::guard::McpTokens::<P::User>::for_provider::<P>()) });
-        #[cfg(feature = "dev-http")]
         {
             let known = self.known_clients.clone();
             let documents = self.documents.clone();

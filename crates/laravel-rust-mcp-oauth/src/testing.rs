@@ -177,7 +177,6 @@ impl McpOAuthTesting {
     ///     "redirect_uris": ["https://client.example/callback"]
     /// })).await?;
     /// ```
-    #[cfg(feature = "dev-http")]
     pub async fn fake_metadata(
         &self,
         url: impl Into<String>,

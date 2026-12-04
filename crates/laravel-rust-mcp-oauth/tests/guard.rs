@@ -1,5 +1,4 @@
 //! HTTP integration tests for the OAuth guard and application facade.
-#![cfg(feature = "dev-guard")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::time::Duration;
@@ -616,8 +615,6 @@ async fn the_token_grant_client_and_user_are_read_from_the_writer() {
         .assert_ok()
         .assert_json_path("user", 4);
 }
-
-#[cfg(feature = "dev-http")]
 #[laravel::test(app = application)]
 async fn fake_metadata_uses_the_registry_and_validates_the_document() {
     use laravel_rust_mcp_oauth::{clients::ClientRegistry, config::McpOAuthConfig};

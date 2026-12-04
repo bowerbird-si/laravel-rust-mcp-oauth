@@ -1,5 +1,4 @@
 //! SQLite integration tests of the Laravel OAuth foundation.
-#![cfg(feature = "dev-foundation")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::future::Future;

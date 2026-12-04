@@ -1,5 +1,4 @@
 //! SQLite coverage of the OAuth HTTP routes using Laravel's test client.
-#![cfg(feature = "dev-http")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;

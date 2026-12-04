@@ -25,12 +25,8 @@ impl McpOAuth {
     /// List this account's current and recently revoked connections.
     pub async fn connections(user: &impl Authenticatable) -> laravel::Result<Vec<Connection>> {
         let store = laravel::resolve::<Store>().await?;
-        #[cfg(feature = "dev-http")]
         let registry = laravel::resolve::<crate::clients::ClientRegistry>().await?;
-        #[cfg(feature = "dev-http")]
         let known = registry.known_clients();
-        #[cfg(not(feature = "dev-http"))]
-        let known = &known_clients::built_in();
 
         let connections = store
             .connections(&account_key(user)?)

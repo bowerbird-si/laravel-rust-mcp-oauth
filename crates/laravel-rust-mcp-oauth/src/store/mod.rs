@@ -129,7 +129,6 @@ impl Store {
     }
 
     /// Invalidate a CIMD cache entry without deleting its grants or overwriting a newer fetch.
-    #[cfg(feature = "dev-http")]
     pub(crate) async fn invalidate_cimd_client(&self, client: &Client, now: Timestamp) -> Result<()> {
         if let Some(fetched) = client.metadata_fetched_at {
             self.row(CLIENT, client.id.as_str())
