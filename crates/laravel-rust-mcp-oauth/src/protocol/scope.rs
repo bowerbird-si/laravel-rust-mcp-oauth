@@ -70,6 +70,10 @@ pub fn granted(requested: Option<&str>, configured: &[String]) -> Vec<String> {
     scopes
 }
 
+pub(crate) fn same_set(left: &[String], right: &[String]) -> bool {
+    left.iter().collect::<HashSet<_>>() == right.iter().collect::<HashSet<_>>()
+}
+
 /// Keep the grant's scopes when absent, or select a subset for a refresh request.
 ///
 /// ```

@@ -12,7 +12,7 @@ use crate::config::McpOAuthConfig;
 use crate::error::Error;
 use crate::store::{Grant, Store};
 
-laravel::db::migrations!(fn migrations = "database/migrations");
+laravel::db::migrations!(pub(crate) fn migrations = "database/migrations");
 
 use crate::hooks::{Hook, Hooks};
 use crate::protocol::known_clients::KnownClient;

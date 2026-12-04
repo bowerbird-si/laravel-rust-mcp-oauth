@@ -379,6 +379,53 @@ async fn cimd_and_dcr_complete_the_flow_and_revoke_the_grant(app: Application) {
         .assert_dispatched_times::<GrantRevoked>(2);
 }
 
+fn application_with_write_scope() -> Application {
+    builder().with_env("MCP_OAUTH_SCOPES", "mcp mcp:write").create()
+}
+
+async fn assert_independent_scope_approvals(app: &Application, first: &str, second: &str) {
+    let events = event::fake();
+    let client = register(app, "Example", &[CALLBACK]).await;
+    let first_code = code(app, &client, CALLBACK, &[("scope", first)]).await;
+    let second_code = code(app, &client, CALLBACK, &[("scope", second)]).await;
+
+    for (approval, scopes) in [(&first_code, first), (&second_code, second)] {
+        let response = exchange(app, &client, approval, &[]).await;
+        let tokens = response.assert_ok().assert_json_path("scope", scopes).json();
+        assert_eq!(
+            tokens["refresh_token"].is_string(),
+            scopes.contains("offline_access")
+        );
+        if scopes.contains("offline_access") {
+            refresh(app, &client, string(&tokens, "refresh_token"), &[])
+                .await
+                .assert_ok()
+                .assert_json_path("scope", scopes);
+        }
+    }
+    events.assert_dispatched_times::<GrantCreated>(2);
+}
+
+#[laravel::test(app = application_with_write_scope)]
+async fn a_narrower_approval_keeps_its_own_scope_set(app: Application) {
+    assert_independent_scope_approvals(&app, "mcp mcp:write offline_access", "mcp").await;
+}
+
+#[laravel::test(app = application_with_write_scope)]
+async fn a_broader_approval_keeps_its_own_scope_set(app: Application) {
+    assert_independent_scope_approvals(&app, "mcp", "mcp mcp:write offline_access").await;
+}
+
+#[laravel::test(app = application)]
+async fn an_approval_redirect_redacts_the_code_in_debug(app: Application) {
+    let path = pending(&app, CIMD, CALLBACK, &[]).await;
+    let response = decide(&app, &path, &User("jane"), "approve").await;
+    response.assert_status(303);
+    let params = parameters(&response);
+    assert!(response.headers()["location"].is_sensitive());
+    assert!(!format!("{response:?}").contains(&params["code"]));
+}
+
 #[laravel::test(app = application)]
 async fn retry_replaces_the_unused_successor_and_replay_revokes_the_grant(app: Application) {
     app.travel_to("2026-12-04T12:00:00Z".parse::<Timestamp>().unwrap());
@@ -580,6 +627,30 @@ async fn approval_uses_the_selected_callback_and_applies_csrf_and_security_heade
 }
 
 #[laravel::test(app = application)]
+async fn known_native_callbacks_show_a_local_program_claim(app: Application) {
+    let codex = "https://chatgpt.com/oauth/codex/client.json";
+    let cursor = "cursor://anysphere.cursor-mcp/oauth/callback";
+    let registry = laravel::resolve::<ClientRegistry>().await.unwrap();
+    registry.fake_metadata(codex, Ok(include_bytes!("fixtures/clients/codex.json").to_vec()));
+    let cursor_id = register(&app, "Cursor", &[cursor]).await;
+
+    for (id, redirect, claim) in [
+        (codex, "http://127.0.0.1:9922/callback", "Codex"),
+        (cursor_id.as_str(), cursor, "Cursor"),
+    ] {
+        let path = pending(&app, id, redirect, &[]).await;
+        app.get(path)
+            .await
+            .assert_ok()
+            .assert_see("Connect a program on this computer to ")
+            .assert_see(&format!(
+                "It says it is {claim}. Only continue if you just started it yourself."
+            ))
+            .assert_dont_see("Cancel this request.");
+    }
+}
+
+#[laravel::test(app = application)]
 async fn guest_continue_returns_to_the_approval_and_switch_signs_out(app: Application) {
     let pending = pending(&app, CIMD, CALLBACK, &[]).await;
     let resume = format!("{pending}/continue");
@@ -681,7 +752,9 @@ async fn cimd_cache_uses_a_bounded_stale_copy_only_for_transient_failures(app: A
 
     clients.fake_metadata(CIMD, Ok(document()));
     pending(&app, CIMD, CALLBACK, &[]).await;
-    app.travel_to("2026-12-13T12:00:00Z".parse::<Timestamp>().unwrap());
+    // The successful fetch and the invalidation share a clock reading, so the fetch advances
+    // the cache timestamp by one stored tick. Check after that version has expired.
+    app.travel_to("2026-12-13T12:00:01Z".parse::<Timestamp>().unwrap());
     clients.fake_metadata(CIMD, Ok(b"{}".to_vec()));
     app.get(requested(CIMD, CALLBACK, &[])).await.assert_status(401);
     clients.fake_metadata(CIMD, Err(FetchError::Transient));

@@ -10,11 +10,16 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     let access_index = table_name("token_access_unique")?;
     let refresh_index = table_name("token_refresh_unique")?;
     let expiry_index = table_name("token_expiry_idx")?;
-    let mysql = matches!(tx.driver(), Driver::MySql | Driver::MariaDb);
+    let collation = match tx.driver() {
+        Driver::MySql => Some("utf8mb4_0900_bin"),
+        Driver::MariaDb => Some("utf8mb4_nopad_bin"),
+        _ => None,
+    };
     tx.schema()
         .create(table_name("tokens")?, |table| {
-            if mysql {
+            if let Some(collation) = collation {
                 table.charset("utf8mb4");
+                table.collation(collation);
             }
             table.id();
             table

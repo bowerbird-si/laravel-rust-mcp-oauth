@@ -70,6 +70,11 @@ pub enum Verdict {
         /// The verified evidence to display.
         source: Source,
     },
+    /// A known client registration uses a callback on this computer.
+    LocalProgram {
+        /// The known name the program claims to be.
+        claims: String,
+    },
     /// The client presented no matching evidence and claims no protected name.
     Unreviewed {
         /// The source of the host to display.
@@ -129,7 +134,7 @@ pub fn built_in() -> Vec<KnownClient> {
 
 /// Assess a resolved client after its selected redirect has been validated against its registration.
 ///
-/// Only an exact known CIMD ID or the selected non-loopback callback can establish identity.
+/// Only an HTTPS callback tied to a known CIMD document or a known callback can verify identity.
 ///
 /// ```
 /// use laravel_rust_mcp_oauth::protocol::known_clients::{built_in, identify, Source, Verdict};
@@ -146,7 +151,14 @@ pub fn identify(
     protected: &[&str],
 ) -> Verdict {
     let source = client_source(client_id);
-    if let Some((client, source)) = evidence(client_id, selected_redirect, known, source) {
+    if redirect_uri::validate(selected_redirect).is_ok()
+        && let Some((client, source)) = evidence(client_id, selected_redirect, known, source)
+    {
+        if is_local_callback(selected_redirect) {
+            return Verdict::LocalProgram {
+                claims: client.name.clone(),
+            };
+        }
         return Verdict::Verified {
             name: client.name.clone(),
             source,
@@ -238,6 +250,11 @@ fn evidence<'a>(
         .map(|client| (client, Source::Redirect))
 }
 
+pub(crate) fn is_local_callback(uri: &str) -> bool {
+    loopback_callback(uri)
+        || redirect_uri::Uri::parse(uri).is_some_and(|uri| !uri.scheme.eq_ignore_ascii_case("https"))
+}
+
 fn loopback_callback(uri: &str) -> bool {
     if redirect_uri::is_loopback(uri) {
         return true;
@@ -306,20 +323,30 @@ mod tests {
     }
 
     #[test]
-    fn verifies_the_exact_cimd_id_even_with_a_loopback_redirect() {
+    fn known_cimd_with_a_loopback_callback_only_claims_a_local_program() {
         let known = built_in();
         let id = "https://chatgpt.com/oauth/codex/client.json";
         let callback = "http://127.0.0.1:8172/callback";
         assert_eq!(
             identify(id, Some("Self-asserted"), callback, &known, &[]),
-            Verdict::Verified {
-                name: "Codex".into(),
-                source: Source::Cimd
+            Verdict::LocalProgram {
+                claims: "Codex".into(),
             }
         );
         assert_eq!(
             identify(&format!("{id}/extra"), None, callback, &known, &[]),
             Verdict::Unreviewed { source: Source::Cimd }
+        );
+    }
+
+    #[test]
+    fn known_private_scheme_callback_only_claims_a_local_program() {
+        let callback = "cursor://anysphere.cursor-mcp/oauth/callback";
+        assert_eq!(
+            identify("client_01", Some("Cursor"), callback, &built_in(), &[]),
+            Verdict::LocalProgram {
+                claims: "Cursor".into()
+            }
         );
     }
 

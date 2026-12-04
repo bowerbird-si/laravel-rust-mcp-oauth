@@ -7,11 +7,16 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     let hash_index = table_name("code_hash_unique")?;
     let grant_foreign = table_name("code_grant_fk")?;
     let expiry_index = table_name("code_expiry_idx")?;
-    let mysql = matches!(tx.driver(), Driver::MySql | Driver::MariaDb);
+    let collation = match tx.driver() {
+        Driver::MySql => Some("utf8mb4_0900_bin"),
+        Driver::MariaDb => Some("utf8mb4_nopad_bin"),
+        _ => None,
+    };
     tx.schema()
         .create(table_name("authorization_codes")?, |table| {
-            if mysql {
+            if let Some(collation) = collation {
                 table.charset("utf8mb4");
+                table.collation(collation);
             }
             table.id();
             table.char("code_hash").length(64);

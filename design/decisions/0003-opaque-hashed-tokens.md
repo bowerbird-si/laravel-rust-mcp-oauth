@@ -16,4 +16,4 @@ SHA-256 hex digests are stored. Token prefix, client ID prefix and table prefix 
 
 Every protected request reads the token row, which also gives immediate revocation. A leaked database
 gives no usable tokens. Secret scanners can recognise the prefixes. An application can share the tables
-with another implementation of the same schema, and grants keep working in both directions.
+with another implementation of the same resource and schema, and grants keep working in both directions.

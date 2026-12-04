@@ -76,7 +76,7 @@ pub struct AppDisplay {
     pub host: String,
     /// Whether the selected callback points to a program on this computer.
     pub local: bool,
-    /// The name the client gave itself, cleaned, when it isn't verified.
+    /// The name claimed by an unverified app or recognised for a local program.
     pub claimed_name: Option<String>,
     /// For a lookalike, the known or protected name it imitates.
     pub imitates: Option<String>,
@@ -85,8 +85,10 @@ pub struct AppDisplay {
 /// The view's client-verification label.
 #[derive(Serialize)]
 pub enum AppVerdict {
-    /// The package or the app recognises the client.
+    /// The selected HTTPS callback is tied to a known client.
     Verified,
+    /// The selected callback is local and the registration is known.
+    LocalProgram,
     /// This client has no known identity.
     Unreviewed,
     /// This client claims a known or protected name without evidence.
@@ -433,7 +435,7 @@ fn display_client(
     client: &Client,
     selected: &str,
 ) -> AppDisplay {
-    let local = redirect_uri::is_loopback(selected);
+    let local = known_clients::is_local_callback(selected);
     let protected = protected.iter().map(String::as_str).collect::<Vec<_>>();
     let verdict = known_clients::identify(
         &client.client_id,
@@ -442,7 +444,14 @@ fn display_client(
         registry.known_clients(),
         &protected,
     );
-    let host = if client.registration == "cimd" {
+    let host = if client.registration == "cimd"
+        && !matches!(
+            &verdict,
+            Verdict::Verified {
+                source: known_clients::Source::Redirect,
+                ..
+            }
+        ) {
         url::Url::parse(&client.client_id)
             .ok()
             .and_then(|url| url.host_str().map(str::to_owned))
@@ -457,6 +466,7 @@ fn display_client(
         .filter(|name| !name.is_empty());
     let (name, verdict, claimed_name, imitates) = match verdict {
         Verdict::Verified { name, .. } => (name, AppVerdict::Verified, None, None),
+        Verdict::LocalProgram { claims } => (host.clone(), AppVerdict::LocalProgram, Some(claims), None),
         Verdict::Unreviewed { .. } => (host.clone(), AppVerdict::Unreviewed, claimed, None),
         Verdict::Lookalike { of, .. } => (host.clone(), AppVerdict::Lookalike, claimed, Some(of)),
     };
@@ -486,13 +496,22 @@ struct Callback<'a> {
 impl Callback<'_> {
     fn finish<'a>(&self, parameters: impl IntoIterator<Item = (&'static str, &'a str)>) -> Response {
         let mut query = Serializer::new(String::new());
-        query.extend_pairs(parameters).append_pair("iss", self.issuer);
+        let mut carries_code = false;
+        for (key, value) in parameters {
+            carries_code |= key == "code";
+            query.append_pair(key, value);
+        }
+        query.append_pair("iss", self.issuer);
         if let Some(state) = self.state {
             query.append_pair("state", state);
         }
         let join = if self.uri.contains('?') { "&" } else { "?" };
-        redirect(format!("{}{join}{}", self.uri, query.finish()))
-            .with_header(header::REFERRER_POLICY, "no-referrer")
+        let mut response = redirect(format!("{}{join}{}", self.uri, query.finish()))
+            .with_header(header::REFERRER_POLICY, "no-referrer");
+        if carries_code && let Some(location) = response.headers_mut().get_mut(header::LOCATION) {
+            location.set_sensitive(true);
+        }
+        response
     }
 
     fn error(&self, failure: Failure) -> Response {

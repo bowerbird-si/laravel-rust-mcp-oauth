@@ -6,11 +6,16 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     let oauth_clients = table_name("oauth_clients")?;
     let client_foreign = table_name("request_client_fk")?;
     let expiry_index = table_name("request_expiry_idx")?;
-    let mysql = matches!(tx.driver(), Driver::MySql | Driver::MariaDb);
+    let collation = match tx.driver() {
+        Driver::MySql => Some("utf8mb4_0900_bin"),
+        Driver::MariaDb => Some("utf8mb4_nopad_bin"),
+        _ => None,
+    };
     tx.schema()
         .create(table_name("authorization_requests")?, |table| {
-            if mysql {
+            if let Some(collation) = collation {
                 table.charset("utf8mb4");
+                table.collation(collation);
             }
             table.ulid("id").primary();
             table

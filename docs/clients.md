@@ -13,7 +13,7 @@ Anyone can start an authorization with any URL, so fetching is locked down:
 - local names such as `localhost` and `*.internal` are refused before any lookup;
 - no redirects, no proxy, no cookies, a 5-second timeout and at most 10 KB.
 
-When a refresh fails for a passing reason (a timeout, a connection error, a 5xx), a cached copy younger than `MCP_OAUTH_METADATA_MAX_STALE_HOURS` (7 days) stands in. A 4xx answer or an invalid document ends the cached copy.
+When a refresh fails for a passing reason (a timeout, a connection error, a 5xx), a cached copy younger than `MCP_OAUTH_METADATA_MAX_STALE_HOURS` (7 days) stands in. A 4xx answer or an invalid document clears the cached callbacks. Each refresh applies its result only while the cache row is at the version it read before fetching. A refresh that loses to another one uses the winning row.
 
 Turn it off with `MCP_OAUTH_CIMD=false`.
 
@@ -54,6 +54,6 @@ McpOAuthServiceProvider::<model::Users<User>>::new()
     )
 ```
 
-A loopback callback alone never verifies a client: any program can listen on `127.0.0.1`.
+Verification requires a selected HTTPS callback tied to a known client. A known registration that uses a loopback or private-use callback appears as a local program and shows the claimed name.
 
 The list `mcp-oauth:clients` prints shows every client that has registered or connected, with its grants and when it was last used.

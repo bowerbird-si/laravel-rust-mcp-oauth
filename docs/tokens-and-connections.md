@@ -1,8 +1,11 @@
 # Tokens and connections
 
-Each approval creates a grant, and the grant's tokens rotate on every refresh until the person or your app revokes it.
+Each approval grants an exact set of scopes, and the grant's tokens rotate on every refresh until the person or your app revokes it.
 
 ## Tokens
+
+An approval reuses a grant only when the account, client and scope set match. A different scope set
+creates a separate grant, so old tokens keep their scopes.
 
 - **Codes** live 5 minutes and work once. A second use revokes every token issued from that code, and any failed exchange (wrong verifier, wrong callback) spends the code too.
 - **Access tokens** live an hour (`MCP_OAUTH_ACCESS_TTL`).
@@ -37,7 +40,7 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, Params(grant): Pa
 }
 ```
 
-Each `Connection` has the grant ID, the app's name and family, whether it is verified, when it was created and when it was last used. Revoked grants stay in the list for `MCP_OAUTH_RETENTION_DAYS` (90).
+Each `Connection` has the grant ID, the app's name and family, whether it is verified, when it was created and when it was last used. A registration is verified there only when all its current callbacks use HTTPS and verify as the same known client. Registrations with local callbacks are unverified. Revoked grants stay in the list for `MCP_OAUTH_RETENTION_DAYS` (90).
 
 When a person changes their password, is suspended or deletes their account, end every connection:
 

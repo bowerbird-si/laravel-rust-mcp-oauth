@@ -22,13 +22,16 @@ test names are listed in `docs/security.md` once they exist.
 
 | Threat | Rule |
 | --- | --- |
-| Consent phishing: an app named "Claude" that isn't | The page names the app by its CIMD or redirect host; unreviewed apps are labelled; lookalike names (after NFKC and a confusables fold) get a "cancel" warning; no remembered consent |
+| Consent phishing: an app named "Claude" that isn't | The selected HTTPS callback must be tied to a known client for verification. A known registration with a local callback gets a local-program prompt that shows the claimed name. Unreviewed lookalikes get a cancel warning. Each connection requires approval |
 | Code interception | PKCE S256 required; `plain` and missing challenges refused; verifier length and alphabet checked; codes bound to client, redirect URI, challenge, resource and scopes |
 | Code replay | Codes are single use; a second use revokes every token issued from the code |
 | Brute force of a verifier | A code is spent by its first exchange attempt, right or wrong; codes live five minutes |
 | Refresh token theft | Rotation on every use; reuse outside the grace window, or of a token whose successor was used, revokes the whole grant and emits `RefreshTokenReplayed` |
 | Open redirect | Redirect URIs matched exactly (loopback: any port); errors before the client and redirect URI are trusted never redirect; userinfo, fragments, non-numeric ports and dangerous schemes refused |
-| Token for another server used here | RFC 8707 resource checked at authorize, at the token endpoint and on every protected request |
+| Token for another server used here | RFC 8707 resource checked at authorize and token exchange. Each table set serves exactly one resource. Deployments with different resources need different `table_prefix` values. Sharing tables is for implementations of the same resource |
+| An approval inherits a different scope set | Grant reuse requires the same account, client and exact scope set. Each code exchange verifies that its scope set matches the grant |
+| Two account IDs compare as one | String account keys compare byte for byte, including trailing spaces |
+| Guest access across transports | A guest method requires a single JSON-RPC 2.0 message in an `application/json` POST. The guard handles OPTIONS itself and sends CORS headers only to allowed origins |
 | Mix-up between authorization servers | `iss` on every authorization response (RFC 9207) |
 | CSRF on the approval form | The `web` group's CSRF check; the pending approval is bound to its ID and consumed once |
 | Clickjacking | `frame-ancestors 'none'` and `X-Frame-Options: DENY` on the approval page |
@@ -38,11 +41,11 @@ test names are listed in `docs/security.md` once they exist.
 | DNS rebinding against the MCP route | The `Origin` check compares against `APP_URL`, never `Host` |
 | Endpoint flooding, CIMD fetch amplification | Per-address limits on authorize (checked before any fetch), register and token; per-account limits on approvals |
 | Database leak | Only SHA-256 digests of codes and tokens are stored; tokens are 256-bit random, so digests can't be reversed |
-| Secrets in logs | Tokens, codes, verifiers and `Location` headers with a code never logged; `Debug` redacts them |
+| Secrets in logs | Tokens, codes and verifiers are redacted in debug output. A `Location` header with a code is marked sensitive |
 | Suspended or deleted user keeps access | `can_use` on every protected request; `revoke_all` for suspension, password changes and deletion; token, grant and user read from the writer, so a lagging replica can't resurrect them |
 | A disconnected client keeps a sibling token | Revoking any token of a grant revokes the whole grant |
 | A known client's callback hidden among others in a DCR registration | "Verified" is decided from the selected redirect URI, not from the registration as a whole |
-| A stale CIMD document keeps a removed callback alive | Cached copies stand in only for transient failures and for at most `metadata_max_stale_hours`; a 4xx or invalid document ends them |
+| A stale CIMD document keeps a removed callback alive | Cached copies stand in only for transient failures and within `metadata_max_stale_hours`. Fetch results and invalidations apply only to the observed cache version, so a losing refresh uses the winning row |
 | Storage outage forcing mass re-authentication | A store error gives 503, not 401 |
 | Header injection in the challenge | Quoted strings escaped in `WWW-Authenticate` |
 

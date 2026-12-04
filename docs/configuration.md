@@ -21,7 +21,7 @@ The settings are the `McpOAuthConfig` config section. Set them in `.env`, or cha
 | `retention_days` | `MCP_OAUTH_RETENTION_DAYS` | `90` | How long revoked grants stay in the connections list |
 | `token_prefix` | `MCP_OAUTH_TOKEN_PREFIX` | `mcp_` | Gives `mcp_at_`, `mcp_rt_` and `mcp_ac_` |
 | `client_id_prefix` | `MCP_OAUTH_CLIENT_ID_PREFIX` | `mcp_c_` | The start of dynamically registered client IDs |
-| `table_prefix` | `MCP_OAUTH_TABLE_PREFIX` | `mcp_` | The start of the five table names |
+| `table_prefix` | `MCP_OAUTH_TABLE_PREFIX` | `mcp_` | The start of the five table names. Use a distinct prefix for each resource |
 | `migrations` | `MCP_OAUTH_MIGRATIONS` | `true` | Whether the crate's migrations run. Turn off when another application owns the tables |
 | `schedule_prune` | `MCP_OAUTH_SCHEDULE_PRUNE` | `true` | Whether `mcp-oauth:prune` runs daily |
 | `authorizations_per_hour` | `MCP_OAUTH_AUTHORIZATIONS_PER_HOUR` | `60` | Per address, checked before any metadata document is fetched |
@@ -49,6 +49,11 @@ Hooks and lists that an environment variable can't hold go on the provider:
 | `with_integer_user_ids()` | Integer user IDs in tables your application owns | [Existing tables](existing-tables.md) |
 | `with_documents(fake)` | Serve metadata documents from memory, for tests | [Testing](testing.md) |
 
-## One resource per application
+## One resource per table set
 
-The crate protects one resource: your MCP route at `APP_URL` plus `resource_path`. Tokens are bound to it (RFC 8707). If you change `resource_path`, existing tokens keep working; call `McpOAuth::revoke_all` for each user if that isn't what you want.
+The crate protects the MCP resource at `APP_URL` plus `resource_path`. Each set of tables serves
+exactly one resource. Set a different `table_prefix` for each application with a different resource.
+Only implementations of the same resource may [share tables](existing-tables.md).
+
+If you change `resource_path` under the same prefix, existing tokens keep working. To end those
+connections, call `McpOAuth::revoke_all` for each user.

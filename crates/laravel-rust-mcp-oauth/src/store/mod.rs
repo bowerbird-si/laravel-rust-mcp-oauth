@@ -17,6 +17,7 @@ use laravel::event;
 use crate::config::McpOAuthConfig;
 use crate::error::Result;
 use crate::events::{GrantCreated, GrantRevoked, RefreshTokenReplayed, RevocationReason};
+use crate::protocol::scope;
 
 const CLIENT: &str = "oauth_clients";
 const GRANT: &str = "grants";
@@ -97,51 +98,66 @@ impl Store {
 
     /// Insert or refresh a CIMD client while retaining its internal ID.
     pub async fn upsert_cimd_client(&self, client: &ClientMetadata, now: Timestamp) -> Result<Client> {
-        let row = client_values(client, "cimd", now)
-            .set("id", laravel::str::ulid().to_string())
-            .set("metadata_fetched_at", now);
-        Ok(db::transaction(async |_| {
-            self.table(CLIENT)
-                .upsert(
-                    row,
-                    ["client_id"],
-                    [
-                        "name",
-                        "client_uri",
-                        "logo_uri",
-                        "redirect_uris",
-                        "family",
-                        "metadata_fetched_at",
-                        "updated_at",
-                    ],
-                )
-                .await?;
-            self.table(CLIENT)
-                .filter(col("client_id").eq(client.client_id.as_str()))
-                .filter(col("registration").eq("cimd"))
-                .first()
-                .await?
-                .ok_or_else(|| {
-                    laravel::Error::msg("the OAuth client ID is already registered through another method")
-                })
-        })
-        .await?)
+        let observed = self.find_client(&client.client_id).await?;
+        self.refresh_cimd_client(&client.client_id, observed.as_ref(), Some(client), now)
+            .await?
+            .ok_or_else(|| {
+                laravel::Error::msg("the OAuth client ID is already registered through another method").into()
+            })
     }
 
-    /// Invalidate a CIMD cache entry without deleting its grants or overwriting a newer fetch.
-    pub(crate) async fn invalidate_cimd_client(&self, client: &Client, now: Timestamp) -> Result<()> {
-        if let Some(fetched) = client.metadata_fetched_at {
-            self.row(CLIENT, client.id.as_str())
+    /// Apply a fetch result only to the client version observed before the fetch.
+    pub(crate) async fn refresh_cimd_client(
+        &self,
+        id: &str,
+        observed: Option<&Client>,
+        metadata: Option<&ClientMetadata>,
+        now: Timestamp,
+    ) -> Result<Option<Client>> {
+        if let Some(client) = observed {
+            let row = self
+                .row(CLIENT, client.id.as_str())
                 .filter(col("registration").eq("cimd"))
-                .filter(col("metadata_fetched_at").eq(fetched))
-                .update(values! {
-                    metadata_fetched_at: Option::<Timestamp>::None,
-                    redirect_uris: Json(Vec::<String>::new()),
-                    updated_at: now,
-                })
-                .await?;
+                .filter(col("client_id").eq(id));
+            let (row, fetched_at) = if let Some(fetched) = client.metadata_fetched_at {
+                // Stored precision also applies to bound timestamps. Advance one tick even if
+                // two refreshes use the same clock reading.
+                let precision = db::default_connection()?.configuration().time_precision.min(6);
+                let tick = SignedDuration::from_nanos(10_i64.pow(9 - u32::from(precision)));
+                (
+                    row.filter(col("metadata_fetched_at").eq(fetched)),
+                    now.max(fetched.checked_add(tick).map_err(laravel::Error::from)?),
+                )
+            } else {
+                (row.filter(col("metadata_fetched_at").is_null()), now)
+            };
+            let changes = match metadata {
+                Some(metadata) => values! {
+                    name: metadata.name.as_deref(),
+                    client_uri: metadata.client_uri.as_deref(),
+                    logo_uri: metadata.logo_uri.as_deref(),
+                    redirect_uris: Json(&metadata.redirect_uris),
+                    family: metadata.family.as_str(),
+                },
+                None => values! { redirect_uris: Json(Vec::<String>::new()) },
+            };
+            row.update(
+                changes
+                    .set("metadata_fetched_at", fetched_at)
+                    .set("updated_at", now),
+            )
+            .await?;
+        } else if let Some(metadata) = metadata {
+            let row = client_values(metadata, "cimd", now)
+                .set("id", laravel::str::ulid().to_string())
+                .set("metadata_fetched_at", now);
+            self.table(CLIENT).insert_or_ignore(row).await?;
         }
-        Ok(())
+
+        Ok(self
+            .find_client(id)
+            .await?
+            .filter(|client| client.registration == "cimd" && client.client_id == id))
     }
 
     /// Insert a DCR registration. A duplicate public ID is a store error.
@@ -158,7 +174,7 @@ impl Store {
         Ok(())
     }
 
-    /// Create a grant or reuse the active grant for this account and client.
+    /// Create a grant or reuse an active grant with the same account, client and scope set.
     pub async fn create_or_reuse_grant(
         &self,
         user: &str,
@@ -181,17 +197,19 @@ impl Store {
         let user_key = self.user_id(user)?;
         // Serialize approvals of the same account/client pair without requiring an active-only index.
         self.row(CLIENT, client).update(values! { id: col("id") }).await?;
-        if let Some(grant) = self
+        let candidates = self
             .table(GRANT)
             .filter(col("user_id").eq(user_key.clone()))
             .filter(col("mcp_oauth_client_id").eq(client))
             .filter(col("revoked_at").is_null())
             .order_by(col("id").asc())
             .lock_for_update()
-            .first::<Grant>()
-            .await?
+            .get::<Grant>()
+            .await?;
+        if let Some(grant) = candidates
+            .into_iter()
+            .find(|grant| scope::same_set(&grant.scopes, scopes))
         {
-            // Previous token rows must keep the original grant and its scope ceiling.
             return Ok(grant);
         }
 

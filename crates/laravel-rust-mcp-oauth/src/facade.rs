@@ -112,19 +112,19 @@ pub(crate) fn account_key(user: &impl Authenticatable) -> laravel::Result<String
 
 fn verified_name<'a>(registration: &Client, known: &'a [KnownClient]) -> Option<&'a str> {
     known.iter().find_map(|client| {
-        let verified = match registration.registration.as_str() {
-            "cimd" => client.client_id.as_deref() == Some(registration.client_id.as_str()),
-            "dcr" => {
-                !registration.redirect_uris.is_empty()
-                    && registration.redirect_uris.iter().all(|redirect| {
-                        matches!(
-                            known_clients::identify("", None, redirect, std::slice::from_ref(client), &[]),
-                            Verdict::Verified { .. }
-                        )
-                    })
-            }
-            _ => false,
-        };
+        let verified = !registration.redirect_uris.is_empty()
+            && registration.redirect_uris.iter().all(|redirect| {
+                matches!(
+                    known_clients::identify(
+                        &registration.client_id,
+                        None,
+                        redirect,
+                        std::slice::from_ref(client),
+                        &[],
+                    ),
+                    Verdict::Verified { .. }
+                )
+            });
         verified.then_some(client.name.as_str())
     })
 }

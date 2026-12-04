@@ -20,6 +20,9 @@
     {% if app.verdict == "Verified" %}
     <h1>Connect {{ app.name }} to {{ service_name }}?</h1>
     <p>{{ app.name }} wants to use {{ service_name }} with your account. Its details come from {{ app.host }}.</p>
+    {% elif app.verdict == "LocalProgram" %}
+    <h1>Connect a program on this computer to {{ service_name }}?</h1>
+    <p>It says it is {{ app.claimed_name }}. Only continue if you just started it yourself.</p>
     {% elif app.verdict == "Lookalike" %}
     <h1>This app isn't {{ app.imitates }}</h1>
     <aside role="alert"><strong>Cancel this request.</strong> An app that calls itself “{{ app.claimed_name }}” is asking to use {{ service_name }} with your account, but it doesn't come from {{ app.imitates }}. Its details come from {{ app.host }}.</aside>
@@ -28,7 +31,7 @@
     <p>An app{% if app.claimed_name %} that calls itself “{{ app.claimed_name }}”{% endif %} wants to use {{ service_name }} with your account. {{ service_name }} hasn't reviewed it. Its details come from {{ app.host }}.</p>
     <aside>Only continue if you just added {{ service_name }} to this app yourself. If someone sent you this link, cancel.</aside>
     {% endif %}
-    {% if app.local %}
+    {% if app.local and app.verdict != "LocalProgram" %}
     <aside>This connects a program on this computer. Only continue if you started it yourself.</aside>
     {% endif %}
     {% if scopes %}

@@ -4,15 +4,16 @@ The approval page is where a person decides whether an assistant may use your ap
 
 ## What it shows
 
-The page names the app by evidence, never by the name the app gives itself:
+The page shows the evidence for the selected callback and labels claims separately.
 
 | The app is | Because | The page says |
 | --- | --- | --- |
-| **Verified** | Its metadata document URL is a known client's, or the callback it uses is one of a known client's callbacks | "Connect Claude to Your App?", and where its details come from |
+| **Verified** | The selected HTTPS callback comes from a known client's metadata document or is on that client's known callback list | "Connect Claude to Your App?", and where its details come from |
+| **Local program** | A known registration uses a loopback or private-use callback | “Connect a program on this computer to Your App?” and “It says it is Codex. Only continue if you just started it yourself.” |
 | **Unreviewed** | Nothing proves who it is | "Connect an app to Your App?", the name it calls itself, its host, and "only continue if you just added Your App to this app yourself" |
 | **A look-alike** | It isn't verified, and its name imitates a known client or a protected name, also with look-alike letters from other alphabets | "This app isn't Claude" and tells the person to cancel |
 
-When the callback goes to `127.0.0.1` or `localhost`, the page adds that this connects a program on this computer.
+The page also flags local callbacks for unreviewed and look-alike apps.
 
 The service name comes from `APP_NAME`.
 
@@ -61,10 +62,10 @@ The crate ships two MiniJinja views: `mcp-oauth::approve` and `mcp-oauth::proble
 | --- | --- |
 | `service_name` | Your `APP_NAME` |
 | `app.name` | The verified name, or the host |
-| `app.verdict` | `"Verified"`, `"Unreviewed"` or `"Lookalike"` |
+| `app.verdict` | `"Verified"`, `"LocalProgram"`, `"Unreviewed"` or `"Lookalike"` |
 | `app.host` | Where the app's details come from |
 | `app.local` | Whether the callback is a program on this computer |
-| `app.claimed_name` | The name the app gave itself, when it isn't verified |
+| `app.claimed_name` | For `LocalProgram`, the known name the program claims. Otherwise, the name supplied by an unreviewed or look-alike app |
 | `app.imitates` | For a look-alike, the name it imitates |
 | `user` | `name` and `email`, or nothing for a guest |
 | `available` | Whether this person may approve |
@@ -78,7 +79,7 @@ The page is sent with `Content-Security-Policy: frame-ancestors 'none'`, `X-Fram
 
 ## The decision
 
-- **Connect** creates the grant (or reuses the one this person already has with this app) and sends the browser back to the app with a one-time code.
+- **Connect** sends the browser back to the app with a one-time code. An active grant is reused when the person, the app and the approved scope set all match. A different scope set gets a separate grant.
 - **Cancel** sends it back with `error=access_denied`.
 - **Use another account** signs the person out and returns to the page.
 

@@ -15,9 +15,9 @@ McpAuthenticate::<User>::new()
 
 For each request it:
 
-1. lets `OPTIONS` through;
+1. answers `OPTIONS` itself with 204 and `Allow: GET, POST, DELETE, OPTIONS`;
 2. refuses a request whose `Origin` header is present and isn't your `APP_URL`'s origin or an allowed one. Native clients send no `Origin` and pass. This stops DNS rebinding attacks;
-3. reads the JSON-RPC method, and lets guest methods through without a token. Your route still receives the original body;
+3. allows a guest method only in an `application/json` POST with one JSON-RPC 2.0 message. Content type parameters such as `charset=utf-8` are allowed. The route still receives the original body;
 4. checks the bearer token, its grant and its user, and asks your `can_use` hook;
 5. checks the required scopes;
 6. puts the grant and the user in the request, and runs your route.
@@ -33,7 +33,12 @@ It checks everything before your MCP server runs. An MCP server turns errors ins
 | A required scope is missing | 403 | `Bearer error="insufficient_scope", scope="<missing>", resource_metadata="…"` |
 | The database can't be read | 503 | none; `Retry-After: 5` |
 
-Every answer is JSON, `{"error": "...", "error_description": "..."}`, with `Cache-Control: no-store`. The 503 matters: a 401 during a database outage would make every assistant throw away its token and ask its user to sign in again.
+Errors return JSON, `{"error": "...", "error_description": "..."}`, with `Cache-Control: no-store`. The 503 matters: a 401 during a database outage would make every assistant throw away its token and ask its user to sign in again.
+
+For `OPTIONS` with an allowed `Origin`, the guard echoes the origin and allows the methods in `Allow`.
+It allows the headers `authorization`, `content-type`, `mcp-protocol-version`, `mcp-session-id` and
+`last-event-id`, with a 600-second preflight cache lifetime. Other `OPTIONS` requests receive 204 without
+CORS headers.
 
 Set the description of the 401 with `MCP_OAUTH_UNAUTHORIZED_MESSAGE`.
 

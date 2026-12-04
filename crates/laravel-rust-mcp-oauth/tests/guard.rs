@@ -176,12 +176,60 @@ fn invalid_token(response: &TestResponse) {
 }
 
 #[laravel::test(app = application)]
-async fn options_reaches_the_handler_before_the_origin_check(app: Application) {
-    app.request(Method::OPTIONS, "/mcp")
-        .header("origin", "https://elsewhere.example")
+async fn options_is_answered_by_the_guard_and_only_allows_trusted_origins(app: Application) {
+    const METHODS: &str = "GET, POST, DELETE, OPTIONS";
+    const HEADERS: &str = "authorization, content-type, mcp-protocol-version, mcp-session-id, last-event-id";
+    for origin in [ORIGIN, "https://client.example"] {
+        app.request(Method::OPTIONS, "/mcp")
+            .header("origin", origin)
+            .await
+            .assert_no_content()
+            .assert_header("allow", METHODS)
+            .assert_header("vary", "Origin")
+            .assert_header("access-control-allow-origin", origin)
+            .assert_header("access-control-allow-methods", METHODS)
+            .assert_header("access-control-allow-headers", HEADERS)
+            .assert_header("access-control-max-age", "600");
+    }
+    for origin in [None, Some("https://elsewhere.example")] {
+        let mut request = app.request(Method::OPTIONS, "/mcp");
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        request
+            .await
+            .assert_no_content()
+            .assert_header("allow", METHODS)
+            .assert_header_missing("access-control-allow-origin")
+            .assert_header_missing("access-control-allow-methods")
+            .assert_header_missing("access-control-allow-headers")
+            .assert_header_missing("access-control-max-age");
+    }
+}
+
+#[laravel::test(app = application)]
+async fn guest_discovery_requires_a_json_post(app: Application) {
+    for method in [Method::GET, Method::DELETE, Method::PUT] {
+        let response = app
+            .request(method, "/mcp")
+            .header("content-type", "application/json")
+            .body(DISCOVER)
+            .await;
+        error(&response, 401, "unauthorized");
+    }
+    for content_type in [None, Some("text/plain"), Some("application/mcp+json")] {
+        let mut request = app.post("/mcp").body(DISCOVER);
+        if let Some(content_type) = content_type {
+            request = request.header("content-type", content_type);
+        }
+        error(&request.await, 401, "unauthorized");
+    }
+    app.post("/mcp")
+        .header("content-type", "application/json; charset=utf-8")
+        .body(DISCOVER)
         .await
         .assert_ok()
-        .assert_json_path("jsonrpc", "2.0");
+        .assert_json_path("result", DISCOVER);
 }
 
 #[laravel::test(app = application)]
@@ -212,6 +260,8 @@ async fn non_objects_and_ambiguous_methods_never_get_guest_access(app: Applicati
     for body in [
         r#"[{"jsonrpc":"2.0","method":"server/discover"}]"#,
         r#"["server/discover"]"#,
+        r#"{"method":"server/discover"}"#,
+        r#"{"jsonrpc":"1.0","method":"server/discover"}"#,
         r#"{"method":"server/discover","method":"tools/list"}"#,
     ] {
         error(&rpc(&app, "/mcp", body).await, 401, "unauthorized");
@@ -470,6 +520,20 @@ async fn connection_verification_requires_known_registration_evidence() {
             vec!["https://client.example/callback".into()],
             true,
             known.name.as_str(),
+        ),
+        (
+            Registration::Cimd,
+            "https://chatgpt.com/oauth/codex/client.json".into(),
+            vec!["http://127.0.0.1/callback".into()],
+            false,
+            "chatgpt.com",
+        ),
+        (
+            Registration::Dcr,
+            "mcp_c_native".into(),
+            vec!["cursor://anysphere.cursor-mcp/oauth/callback".into()],
+            false,
+            "cursor://anysphere.cursor-mcp",
         ),
         (
             Registration::Dcr,

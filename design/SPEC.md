@@ -77,11 +77,15 @@ route.middleware(McpAuthenticate::<User>::new()).group(|route| {
 
 `McpAuthenticate<U>`:
 
-1. passes `OPTIONS` through;
+1. answers `OPTIONS` with 204 and `Allow: GET, POST, DELETE, OPTIONS`. For an allowed `Origin` it
+   echoes the origin and returns the same methods, the allowed request headers (`authorization`,
+   `content-type`, `mcp-protocol-version`, `mcp-session-id`, `last-event-id`), and a 600-second
+   preflight cache lifetime;
 2. refuses (403) a request whose `Origin` header is present and isn't `APP_URL`'s origin or one of
    `allowed_origins(..)`, against DNS rebinding; requests without `Origin` (native clients) pass;
-3. loads the body (`load_input`, bounded by the framework's body limit), reads the JSON-RPC `method` and
-   lets the guest methods through without a token; the route still receives the original bytes;
+3. loads the body within the framework's body limit. A guest method runs only for a `POST` with
+   `Content-Type: application/json` (parameters allowed) and one JSON-RPC 2.0 message with a listed
+   method. The route still receives the original bytes;
 4. otherwise requires `Authorization: Bearer <token>`, hashes it and loads token, grant and user from the
    **writer** connection, so a revocation or suspension in another request is seen at once even with read
    replicas;
@@ -229,7 +233,9 @@ Authorization-server metadata:
   `client_id` must equal the URL. It is fetched by the rules in Behaviour at the edges and cached for
   `metadata_cache_hours`. When a refresh fails for a transient reason (timeout, connection error, 5xx), a
   cached copy younger than `metadata_max_stale_hours` stands in. A 4xx answer or an invalid document ends
-  the cached copy: its callbacks stop working.
+  the cached copy and clears its callbacks. Each refresh updates the row only if
+  `metadata_fetched_at` still matches the value read before the fetch. An invalidation also advances
+  that timestamp. A first insert requires the row to be absent. A losing refresh reads the current row.
 - **DCR.** `POST /oauth/register` with JSON. Accepted: `client_name`, `redirect_uris` (an array, 1 to 10),
   `grant_types` (only `authorization_code` and `refresh_token`), `response_types` (only `code`),
   `token_endpoint_auth_method` (any value is answered as `none`), `client_uri`, `logo_uri`, `scope`,
@@ -263,7 +269,7 @@ The view `mcp-oauth::approve` gets plain data:
 
 ```rust
 pub struct ApprovalView {
-    pub app: AppDisplay,           // name, verdict (Verified | Unreviewed | Lookalike), host, local (loopback only)
+    pub app: AppDisplay,           // name, verdict (Verified | LocalProgram | Unreviewed | Lookalike), host, local
     pub user: Option<UserDisplay>, // name and email of the signed-in person, or None for a guest
     pub available: bool,           // can_approve's answer
     pub scopes: Vec<ScopeLine>,    // each scope with the app's wording from config
@@ -276,19 +282,20 @@ pub struct ApprovalView {
 
 - The app is named by its CIMD host or by the host of the **selected** redirect URI, never by its
   self-asserted name alone.
-- **Verified** means the client is a known client by evidence: its CIMD URL, or the selected redirect URI
-  is one of that client's registered callbacks. A DCR client with a known client's callback among others
-  is verified only when the selected callback is that one. The client family used for analytics is kept
-  apart from this verdict.
-- The "program on this computer" warning depends on the selected redirect URI being loopback.
+- **Verified** requires a selected HTTPS callback from a known client's CIMD document or a known
+  callback. The client family used for analytics is independent of this verdict.
+- **LocalProgram** means a known client registration uses a loopback or private-use callback. The page
+  asks “Connect a program on this computer to {service}?” and says “It says it is {claims}. Only continue
+  if you just started it yourself.” The view puts the known client's name in `app.claimed_name`.
 - **Lookalike:** an unreviewed app whose name, after NFKC and a confusables fold, matches a known client or
   a protected name ("Anthropic", "OpenAI", and the app's own list) gets a warning that tells the person
   to cancel.
 - The page sends `Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options: DENY`,
   `Cache-Control: private, no-store` and `Referrer-Policy: same-origin`.
 - `decision=approve` consumes the pending approval atomically, creates or reuses the grant for the same
-  user and client, and redirects with `code`, `state` and `iss`. That redirect carries
-  `Referrer-Policy: no-referrer` and `Cache-Control: private, no-store`.
+  user, client and exact scope set, regardless of scope order. A different scope set creates a separate
+  grant. The redirect carries `code`, `state` and `iss` with `Referrer-Policy: no-referrer` and
+  `Cache-Control: private, no-store`. Its `Location` header is marked sensitive for debug output.
 - `deny` redirects with `error=access_denied`. `switch` signs the person out and returns to the page.
 - A guest's "Log in" link is `GET /oauth/authorize/{pending}/continue`, a route behind the framework's
   `Authenticate` middleware. The middleware stores the page as the intended URL and sends the guest to the
@@ -308,7 +315,8 @@ MiniJinja, so it enables the framework's `minijinja` feature (on by default in t
 - `authorization_code`: `code`, `redirect_uri`, `code_verifier`, optional `resource`. The code is claimed
   first; any failure after that (expired, wrong redirect URI, wrong verifier, wrong resource, revoked
   grant) leaves it spent, and the client starts a new authorization. Verifiers are 43 to 128 characters of
-  the RFC 7636 alphabet; a challenge is exactly 43 base64url characters.
+  the RFC 7636 alphabet. A challenge is exactly 43 base64url characters. The code and grant must agree
+  on the scope set, and the token carries exactly the approved scopes.
 - `refresh_token`: `refresh_token`, optional `resource` and `scope`. Scopes and resource belong to the
   grant, not to each token: a `scope` that asks for more than the grant has is refused with
   `invalid_scope`, and a narrower one is answered with the grant's scopes, named in the response's
@@ -372,15 +380,18 @@ version.
 - Codes, refresh tokens and pending approvals are claimed with a conditional `UPDATE … WHERE` whose
   affected-row count decides, in the same transaction as what they produce. This works on PostgreSQL,
   MySQL and SQLite.
-- An application has exactly one protected resource, the configured one. RFC 8707 is checked at the
-  authorization and token endpoints, and every token is bound to that resource. Changing `resource_path`
-  keeps existing tokens valid; revoke them with `revoke_all` if that isn't wanted.
-- The connections list marks an app verified from the client record alone: a known CIMD URL, or a DCR
-  client whose registered redirect URIs all belong to one known client.
+- Each set of tables serves exactly one protected resource. RFC 8707 is checked at the authorization
+  and token endpoints. The table set binds stored tokens to that resource. Use different
+  `table_prefix` values for applications with different resources. Changing `resource_path` keeps
+  existing tokens valid under the same prefix. To end those connections, revoke them with `revoke_all`.
+- Account keys and client IDs compare byte for byte. MySQL and MariaDB use binary collations that
+  treat trailing spaces as significant. See [decision 0009](decisions/0009-byte-exact-account-keys.md).
+- The connections list marks a registration verified only if it has callbacks and every current
+  callback verifies as the same known client. Registrations with local callbacks are unverified there.
 - Events (`GrantCreated`, `GrantRevoked`, `RefreshTokenReplayed`) are dispatched after the transaction
   commits. A rolled-back transaction emits none.
 - Because the hashes, prefixes and table names are configurable, an application can share the tables with
-  another implementation of the same schema, and grants keep working in both directions.
+  another implementation serving the same resource and using the same schema. Grants work in both directions.
 
 ## Behaviour at the edges
 
@@ -396,7 +407,7 @@ version.
 - **Concurrency.** Two refreshes of one token, two approvals of one pending request and two exchanges of
   one code: exactly one succeeds, on every supported database.
 - **Logging.** Tokens, codes, verifiers and `Location` headers carrying a code are never logged. Every type
-  that holds one prints `[redacted]` in `Debug`.
+  that holds a credential redacts it in `Debug`.
 - **Clock.** All expiry arithmetic saturates. Times are UTC.
 - **Suspension.** `can_use` runs on every protected request, so a refused user's tokens stop working at
   once.

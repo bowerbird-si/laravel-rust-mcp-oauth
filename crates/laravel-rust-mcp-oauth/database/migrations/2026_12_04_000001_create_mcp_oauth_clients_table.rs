@@ -4,15 +4,19 @@ use crate::config::migration_table as table_name;
 
 pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     let client_id_unique = table_name("oauth_client_id_unique")?;
-    let mysql = matches!(tx.driver(), Driver::MySql | Driver::MariaDb);
+    let collation = match tx.driver() {
+        Driver::MySql => Some("utf8mb4_0900_bin"),
+        Driver::MariaDb => Some("utf8mb4_nopad_bin"),
+        _ => None,
+    };
     tx.schema()
         .create(table_name("oauth_clients")?, |table| {
-            table.ulid("id").primary();
-            let client_id = table.string("client_id").length(512);
-            if mysql {
-                client_id.collation("utf8mb4_bin");
+            if let Some(collation) = collation {
                 table.charset("utf8mb4");
+                table.collation(collation);
             }
+            table.ulid("id").primary();
+            table.string("client_id").length(512);
             table.unique("client_id").name(client_id_unique);
             table.string("registration").length(8);
             table.string("name").length(120).nullable();

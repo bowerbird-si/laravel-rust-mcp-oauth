@@ -1,6 +1,6 @@
 # Existing tables
 
-If another application already issues tokens from the same tables, the crate can share them, so connected assistants keep working while you move over.
+If another implementation of the same MCP resource already issues tokens, share its tables to keep assistants connected while you move over.
 
 ## The tables
 
@@ -9,7 +9,7 @@ With the default prefix `mcp_`:
 | Table | Holds |
 | --- | --- |
 | `mcp_oauth_clients` | Every client: its ID, how it registered (`cimd` or `dcr`), name, callbacks, family, when its document was fetched |
-| `mcp_grants` | One row per person and app: user, client, scopes, family, last used, revoked |
+| `mcp_grants` | A person's permission for an app and scope set, with last use and revocation timestamps |
 | `mcp_authorization_requests` | Pending approvals |
 | `mcp_authorization_codes` | Codes, as SHA-256 digests, with their callback, challenge, resource and scopes |
 | `mcp_tokens` | Access and refresh tokens, as SHA-256 digests, with their expiry, rotation and revocation |
@@ -18,7 +18,10 @@ The exact columns are in the crate's `database/migrations/`. They stay stable wi
 
 ## Sharing them
 
-Point the crate at the tables and let the other application keep owning the schema:
+One set of tables serves exactly one MCP resource. Applications with different resources must use
+different `table_prefix` values. Sharing tables is for two implementations of the same resource.
+
+Point the crate at the tables and let the other implementation keep owning the schema.
 
 ```env
 MCP_OAUTH_MIGRATIONS=false
@@ -40,6 +43,13 @@ Then both directions work:
 - tokens this crate issues are stored the same way: hex digests, `replaced_by_id`, `rotated_at` and `revoked_at`. So the other application can verify them too, and you can switch back.
 
 The other application must follow the same rules for the rows to mean the same thing: SHA-256 hex digests of the full token, refresh rotation with the same grace window, and a revoked grant ending all its tokens.
+
+String account IDs and public client IDs must compare byte for byte, including trailing spaces.
+The bundled migrations use `utf8mb4_0900_bin` on MySQL and `utf8mb4_nopad_bin` on MariaDB.
+If you own the tables, use equivalent collations. Use `mariadb://` to select the MariaDB dialect.
+
+The metadata store uses `metadata_fetched_at` as a cache version. Use the same timestamp precision
+as the database connection. A row with an empty callback list represents an invalidated document.
 
 ## Moving over
 

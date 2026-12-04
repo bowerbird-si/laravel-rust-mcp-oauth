@@ -158,6 +158,7 @@ async fn exchange_code(
             if grant.client_id != client.id
                 || redirect != Some(code.authorization.redirect_uri.as_str())
                 || !verifier.is_some_and(|value| pkce::verify(value, &code.authorization.code_challenge))
+                || !scope::same_set(&code.authorization.scopes, &grant.scopes)
             {
                 return None;
             }

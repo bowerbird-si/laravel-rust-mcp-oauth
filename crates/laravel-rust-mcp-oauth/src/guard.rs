@@ -37,7 +37,7 @@ impl<U> Default for McpAuthenticate<U> {
 }
 
 impl<U> McpAuthenticate<U> {
-    /// Require authentication for all methods, with no additional scopes or origins.
+    /// Require authentication for all requests except preflights, with no extra scopes or origins.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -48,7 +48,7 @@ impl<U> McpAuthenticate<U> {
         }
     }
 
-    /// Allow these single-message JSON-RPC methods to run for guests.
+    /// Allow these single-message JSON-RPC methods in JSON POST requests from guests.
     #[must_use]
     pub fn allow_guest_methods(mut self, methods: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.guest_methods.extend(methods.into_iter().map(Into::into));
@@ -77,10 +77,12 @@ impl<U> McpAuthenticate<U> {
         #[derive(Deserialize)]
         struct Message<'a> {
             #[serde(borrow)]
+            jsonrpc: std::borrow::Cow<'a, str>,
+            #[serde(borrow)]
             method: std::borrow::Cow<'a, str>,
         }
 
-        if self.guest_methods.is_empty() {
+        if self.guest_methods.is_empty() || request.method() != Method::POST || !posts_json(request) {
             return false;
         }
         let Some(body) = request.content() else {
@@ -91,20 +93,24 @@ impl<U> McpAuthenticate<U> {
             return false;
         }
         serde_json::from_slice::<Message<'_>>(body).is_ok_and(|message| {
-            self.guest_methods
-                .iter()
-                .any(|method| method.as_str() == message.method)
+            message.jsonrpc == "2.0"
+                && self
+                    .guest_methods
+                    .iter()
+                    .any(|method| method.as_str() == message.method)
         })
     }
 }
 
 impl<U: Authenticatable> Middleware for McpAuthenticate<U> {
     async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
-        if request.method() == Method::OPTIONS {
-            return Ok(next.run(request).await);
-        }
         let config = laravel::config();
-        if !origin_allowed(&request, &config.app.url, &self.origins) {
+        let allowed = origin_allowed(&request, &config.app.url, &self.origins);
+        if request.method() == Method::OPTIONS {
+            let origin = request.headers().get(header::ORIGIN).filter(|_| allowed);
+            return Ok(preflight(origin));
+        }
+        if !allowed {
             return Ok(oauth_error(
                 StatusCode::FORBIDDEN,
                 "invalid_origin",
@@ -377,6 +383,38 @@ async fn check_access<U: Authenticatable>(bearer: &str) -> laravel::Result<Optio
         .await?
         .check_access(bearer)
         .await
+}
+
+fn posts_json(request: &Request) -> bool {
+    let mut types = request.headers().get_all(header::CONTENT_TYPE).iter();
+    let Some(value) = types.next().and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    types.next().is_none()
+        && value
+            .split(';')
+            .next()
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
+}
+
+fn preflight(origin: Option<&laravel::http::HeaderValue>) -> Response {
+    const METHODS: &str = "GET, POST, DELETE, OPTIONS";
+    let response = Response::new(())
+        .with_status(StatusCode::NO_CONTENT)
+        .with_header(header::ALLOW, METHODS)
+        .with_header(header::VARY, "Origin");
+    if let Some(origin) = origin {
+        response
+            .with_header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone())
+            .with_header(header::ACCESS_CONTROL_ALLOW_METHODS, METHODS)
+            .with_header(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                "authorization, content-type, mcp-protocol-version, mcp-session-id, last-event-id",
+            )
+            .with_header(header::ACCESS_CONTROL_MAX_AGE, "600")
+    } else {
+        response
+    }
 }
 
 fn origin_allowed(request: &Request, app_url: &str, extra: &[String]) -> bool {
