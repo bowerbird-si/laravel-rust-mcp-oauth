@@ -17,7 +17,7 @@ The settings are the `McpOAuthConfig` config section. Set them in `.env`, or cha
 | `code_ttl_seconds` | `MCP_OAUTH_CODE_TTL` | `300` | How long an authorization code works |
 | `pending_ttl_seconds` | `MCP_OAUTH_PENDING_TTL` | `1800` | How long the approval page waits for a decision |
 | `metadata_cache_hours` | `MCP_OAUTH_METADATA_CACHE_HOURS` | `24` | How long a client's metadata document is cached |
-| `metadata_max_stale_hours` | `MCP_OAUTH_METADATA_MAX_STALE_HOURS` | `168` | How long a cached document may stand in when a refresh fails for a passing reason |
+| `metadata_max_stale_hours` | `MCP_OAUTH_METADATA_MAX_STALE_HOURS` | `168` | How long cached metadata may stand in during a refresh or after a transient failure |
 | `retention_days` | `MCP_OAUTH_RETENTION_DAYS` | `90` | How long revoked grants stay in the connections list |
 | `token_prefix` | `MCP_OAUTH_TOKEN_PREFIX` | `mcp_` | Gives `mcp_at_`, `mcp_rt_` and `mcp_ac_` |
 | `client_id_prefix` | `MCP_OAUTH_CLIENT_ID_PREFIX` | `mcp_c_` | The start of dynamically registered client IDs |

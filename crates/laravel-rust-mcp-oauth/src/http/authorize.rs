@@ -152,7 +152,7 @@ async fn start(
         .resolve(store, config, id, now())
         .await?
         .ok_or_else(Failure::client)?;
-    if !matches_client(&client, redirect_uri) {
+    if !client.matches_redirect(redirect_uri) {
         return Err(Failure::request(
             "This callback is not registered for the client.",
         ));
@@ -325,7 +325,7 @@ pub(super) async fn decide<U: Authenticatable>(
                 user_id,
                 family: known_clients::family(
                     &client.client_id,
-                    client.name.as_deref(),
+                    None,
                     &pending.authorization.redirect_uri,
                     registry.known_clients(),
                 ),
@@ -386,7 +386,7 @@ fn expired_pending() -> Failure {
     Failure::new(
         StatusCode::BAD_REQUEST,
         "invalid_request",
-        "This connection request has expired or was already decided.",
+        "This connection request has expired, was already decided, or no longer has a registered callback.",
     )
 }
 
@@ -401,16 +401,9 @@ async fn live_pending(store: &Store, id: &str) -> HttpResult<(Pending, Client)> 
     let client = store
         .client(&pending.client_id)
         .await?
-        .filter(|client| matches_client(client, &pending.authorization.redirect_uri))
+        .filter(|client| client.matches_redirect(&pending.authorization.redirect_uri))
         .ok_or_else(expired_pending)?;
     Ok((pending, client))
-}
-
-fn matches_client(client: &Client, selected: &str) -> bool {
-    client
-        .redirect_uris
-        .iter()
-        .any(|registered| redirect_uri::matches(registered, selected))
 }
 
 fn account_id<U: Authenticatable>(user: &U) -> HttpResult<String> {
@@ -496,9 +489,7 @@ struct Callback<'a> {
 impl Callback<'_> {
     fn finish<'a>(&self, parameters: impl IntoIterator<Item = (&'static str, &'a str)>) -> Response {
         let mut query = Serializer::new(String::new());
-        let mut carries_code = false;
         for (key, value) in parameters {
-            carries_code |= key == "code";
             query.append_pair(key, value);
         }
         query.append_pair("iss", self.issuer);
@@ -508,7 +499,7 @@ impl Callback<'_> {
         let join = if self.uri.contains('?') { "&" } else { "?" };
         let mut response = redirect(format!("{}{join}{}", self.uri, query.finish()))
             .with_header(header::REFERRER_POLICY, "no-referrer");
-        if carries_code && let Some(location) = response.headers_mut().get_mut(header::LOCATION) {
+        if let Some(location) = response.headers_mut().get_mut(header::LOCATION) {
             location.set_sensitive(true);
         }
         response

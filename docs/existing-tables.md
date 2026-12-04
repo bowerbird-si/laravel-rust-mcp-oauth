@@ -44,6 +44,8 @@ Then both directions work:
 
 The other application must follow the same rules for the rows to mean the same thing: SHA-256 hex digests of the full token, refresh rotation with the same grace window, and a revoked grant ending all its tokens.
 
+Shared grants use their stored analytics family. When issuing grants in either application, derive that label from a known CIMD client ID or the selected known callback, and use `other` when neither is available.
+
 String account IDs and public client IDs must compare byte for byte, including trailing spaces.
 The bundled migrations use `utf8mb4_0900_bin` on MySQL and `utf8mb4_nopad_bin` on MariaDB.
 If you own the tables, use equivalent collations. Use `mariadb://` to select the MariaDB dialect.

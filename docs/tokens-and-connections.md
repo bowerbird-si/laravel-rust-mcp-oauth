@@ -15,7 +15,9 @@ Tokens look like `mcp_at_…` (access), `mcp_rt_…` (refresh) and `mcp_ac_…` 
 
 ## Refresh rotation
 
-Every refresh returns a new pair and retires the old refresh token. If an old refresh token comes back:
+Every successful refresh returns a new pair and retires the old refresh token. Omit the `scope` parameter or send the full approved set in any order. Wider and narrower sets return `invalid_scope`. For a narrower set, the response explains that the server issues the grant's full scopes.
+
+If an old refresh token comes back:
 
 - **within 2 minutes** (`MCP_OAUTH_REFRESH_GRACE`), while its replacement is still unused, the crate assumes the client lost the answer and retries. It revokes the unused replacement and returns a fresh pair;
 - **otherwise** someone may have stolen it, so the whole grant is revoked and `RefreshTokenReplayed` fires. The person connects again.
@@ -40,7 +42,7 @@ pub async fn destroy(Authenticated(user): Authenticated<User>, Params(grant): Pa
 }
 ```
 
-Each `Connection` has the grant ID, the app's name and family, whether it is verified, when it was created and when it was last used. A registration is verified there only when all its current callbacks use HTTPS and verify as the same known client. Registrations with local callbacks are unverified. Revoked grants stay in the list for `MCP_OAUTH_RETENTION_DAYS` (90).
+Each `Connection` has the grant ID, the app's name and family, the approved `scopes`, whether it is verified, when it was created and when it was last used. A registration is verified there only when all its current callbacks use HTTPS and verify as the same known client. Registrations with local callbacks are unverified. Revoked grants stay in the list for `MCP_OAUTH_RETENTION_DAYS` (90).
 
 When a person changes their password, is suspended or deletes their account, end every connection:
 

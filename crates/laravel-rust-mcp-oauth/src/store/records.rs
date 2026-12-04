@@ -74,6 +74,14 @@ pub struct Client {
     pub last_used_at: Option<Timestamp>,
 }
 
+impl Client {
+    pub(crate) fn matches_redirect(&self, selected: &str) -> bool {
+        self.redirect_uris
+            .iter()
+            .any(|registered| crate::protocol::redirect_uri::matches(registered, selected))
+    }
+}
+
 /// A user-approved connection.
 #[derive(Clone)]
 pub struct Grant {

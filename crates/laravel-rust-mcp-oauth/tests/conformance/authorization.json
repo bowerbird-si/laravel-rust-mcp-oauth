@@ -415,6 +415,37 @@
       }
     },
     {
+      "name": "A refresh requesting fewer scopes returns invalid_scope",
+      "request": {
+        "method": "POST",
+        "path": "/oauth/token",
+        "body": {
+          "form": {
+            "grant_type": "refresh_token",
+            "client_id": "${client_id}",
+            "refresh_token": "${refresh}",
+            "scope": "mcp"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "headers": {
+          "cache-control": {
+            "equals": "no-store"
+          }
+        },
+        "json": {
+          "/error": {
+            "equals": "invalid_scope"
+          },
+          "/error_description": {
+            "equals": "This server issues the grant's full scopes."
+          }
+        }
+      }
+    },
+    {
       "name": "Refresh returns a non-cacheable token response",
       "request": {
         "method": "POST",
@@ -424,6 +455,7 @@
             "grant_type": "refresh_token",
             "client_id": "${client_id}",
             "refresh_token": "${refresh}",
+            "scope": "offline_access mcp",
             "resource": "${origin}/mcp"
           }
         }

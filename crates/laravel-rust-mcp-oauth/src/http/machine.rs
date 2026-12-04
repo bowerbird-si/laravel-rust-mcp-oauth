@@ -5,7 +5,7 @@ use crate::{
     clients::valid_client_id,
     events::RevocationReason,
     protocol::{
-        dcr, known_clients, metadata, pkce, resource, scope,
+        dcr, metadata, pkce, resource, scope,
         secret::{self, Secret, TokenKind},
     },
     store::{Client, ClientMetadata, CodeExchange, RefreshExchange, TokenPair},
@@ -42,32 +42,21 @@ fn metadata_response(data: Value) -> Response {
 pub(super) async fn register(
     config: Section<McpOAuthConfig>,
     store: Inject<Store>,
-    registry: Inject<ClientRegistry>,
     raw: RawRequest,
 ) -> Response {
-    register_client(&config, &store, &registry, Request::from_http(raw))
+    register_client(&config, &store, Request::from_http(raw))
         .await
         .unwrap_or_else(Failure::json)
 }
 
-async fn register_client(
-    config: &McpOAuthConfig,
-    store: &Store,
-    registry: &ClientRegistry,
-    request: Request,
-) -> HttpResult<Response> {
+async fn register_client(config: &McpOAuthConfig, store: &Store, request: Request) -> HttpResult<Response> {
     limit("register", request.ip(), config.registrations_per_hour, true).await?;
     let payload = body(request, "application/json").await?;
     let registration = dcr::parse_registration(&payload)
         .map_err(|error| Failure::new(StatusCode::BAD_REQUEST, error.code(), error.description()))?;
     let id = secret::client_id(&config.client_id_prefix);
     let registration_data = ClientMetadata {
-        family: known_clients::family(
-            &id,
-            registration.client_name.as_deref(),
-            "",
-            registry.known_clients(),
-        ),
+        family: "other".into(),
         client_id: id.clone(),
         name: registration.client_name.clone(),
         client_uri: registration.client_uri.clone(),
@@ -212,9 +201,22 @@ async fn exchange_refresh(
             if grant.client_id != client.id {
                 return None;
             }
-            if scope::narrow(argument(input, "scope"), &grant.scopes).is_err() {
-                error = Failure::scope();
-                return None;
+            if let Some(requested) = argument(input, "scope") {
+                match scope::narrow(Some(requested), &grant.scopes) {
+                    Ok(scopes) if scope::same_set(&scopes, &grant.scopes) => {}
+                    Ok(_) => {
+                        error = Failure::new(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_scope",
+                            "This server issues the grant's full scopes.",
+                        );
+                        return None;
+                    }
+                    Err(_) => {
+                        error = Failure::scope();
+                        return None;
+                    }
+                }
             }
             let (pair, response) = issue(config, &grant.scopes, now, &mut error)?;
             issued = Some(response);

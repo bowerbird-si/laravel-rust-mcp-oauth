@@ -41,11 +41,14 @@ test names are listed in `docs/security.md` once they exist.
 | DNS rebinding against the MCP route | The `Origin` check compares against `APP_URL`, never `Host` |
 | Endpoint flooding, CIMD fetch amplification | Per-address limits on authorize (checked before any fetch), register and token; per-account limits on approvals |
 | Database leak | Only SHA-256 digests of codes and tokens are stored; tokens are 256-bit random, so digests can't be reversed |
-| Secrets in logs | Tokens, codes and verifiers are redacted in debug output. A `Location` header with a code is marked sensitive |
+| Secrets in logs | Tokens, codes and verifiers are redacted in debug output. Every callback `Location` header is marked sensitive, including errors and denials that carry state |
 | Suspended or deleted user keeps access | `can_use` on every protected request; `revoke_all` for suspension, password changes and deletion; token, grant and user read from the writer, so a lagging replica can't resurrect them |
 | A disconnected client keeps a sibling token | Revoking any token of a grant revokes the whole grant |
 | A known client's callback hidden among others in a DCR registration | "Verified" is decided from the selected redirect URI, not from the registration as a whole |
-| A stale CIMD document keeps a removed callback alive | Cached copies stand in only for transient failures and within `metadata_max_stale_hours`. Fetch results and invalidations apply only to the observed cache version, so a losing refresh uses the winning row |
+| A stale CIMD document keeps a removed callback alive | An atomic lock per client ID serializes refreshes even on first registration. Cached copies stand in during contention or after transient failures only within `metadata_max_stale_hours`. Conditional writes apply to the observed version, and a losing write reads the current row |
+| A callback is removed after authorization started | Approval and code exchange check the current callbacks in their writer transactions |
+| An app chooses a name to influence rate limits | Client family is for analytics. Known CIMD IDs and known selected callbacks supply the label, and other apps are labeled `other`. Enforcement uses the grant ID or account |
+| A refresh requests fewer scopes than its tokens would carry | A supplied refresh scope must equal the approved set. Wider and narrower sets are rejected before rotation |
 | Storage outage forcing mass re-authentication | A store error gives 503, not 401 |
 | Header injection in the challenge | Quoted strings escaped in `WWW-Authenticate` |
 

@@ -132,6 +132,9 @@ async fn can_write(grant: McpGrant) -> laravel::Result<bool> {
   `McpAuthenticate` it fails with a 500 and a message naming the middleware.
 - The user row comes from the application's user provider. An application with read replicas should
   read suspension state in `can_use` from the writer, so a suspension takes effect at once.
+- `McpGrant::client_family()` is an analytics label from a known CIMD client ID or the selected known
+  callback. Without either, the family is `other`. Use the grant ID or account for enforcement such
+  as rate limits.
 - `McpUser<U>` is the user `McpAuthenticate` already checked, taken from the request extensions. It does
   no second read.
 - `when` only hides a tool: a client that calls a hidden tool gets JSON-RPC `-32602`, not an HTTP 403.
@@ -145,7 +148,7 @@ async fn can_write(grant: McpGrant) -> laravel::Result<bool> {
 ### Connections, revocation and pruning
 
 ```rust
-let connections = McpOAuth::connections(&user).await?; // Vec<Connection>: id, app name, family, verified, created_at, last_used_at
+let connections = McpOAuth::connections(&user).await?; // Vec<Connection>: id, app name, family, scopes, verified, created_at, last_used_at, revoked_at
 McpOAuth::revoke(&grant_id, &user).await?;              // only the user's own grant; Ok(false) when not found
 McpOAuth::revoke_all(&user).await?;                     // on suspension, password change or account deletion
 ```
@@ -233,9 +236,13 @@ Authorization-server metadata:
   `client_id` must equal the URL. It is fetched by the rules in Behaviour at the edges and cached for
   `metadata_cache_hours`. When a refresh fails for a transient reason (timeout, connection error, 5xx), a
   cached copy younger than `metadata_max_stale_hours` stands in. A 4xx answer or an invalid document ends
-  the cached copy and clears its callbacks. Each refresh updates the row only if
-  `metadata_fetched_at` still matches the value read before the fetch. An invalidation also advances
-  that timestamp. A first insert requires the row to be absent. A losing refresh reads the current row.
+  the cached copy and clears its callbacks. A 15-second atomic cache lock serializes refreshes per
+  client ID, including first fetches. Deployments with multiple workers use a shared cache store
+  that supports locks. A request that finds the lock held skips the fetch and uses the writer row
+  only while it is within `metadata_max_stale_hours`. Without a usable row it shows a
+  `temporarily_unavailable` problem page. A refresh updates the row only if `metadata_fetched_at`
+  still matches the value read before the fetch. An invalidation also advances that timestamp.
+  A first insert requires the row to be absent. A losing write uses the current writer row.
 - **DCR.** `POST /oauth/register` with JSON. Accepted: `client_name`, `redirect_uris` (an array, 1 to 10),
   `grant_types` (only `authorization_code` and `refresh_token`), `response_types` (only `code`),
   `token_endpoint_auth_method` (any value is answered as `none`), `client_uri`, `logo_uri`, `scope`,
@@ -294,8 +301,11 @@ pub struct ApprovalView {
   `Cache-Control: private, no-store` and `Referrer-Policy: same-origin`.
 - `decision=approve` consumes the pending approval atomically, creates or reuses the grant for the same
   user, client and exact scope set, regardless of scope order. A different scope set creates a separate
-  grant. The redirect carries `code`, `state` and `iss` with `Referrer-Policy: no-referrer` and
-  `Cache-Control: private, no-store`. Its `Location` header is marked sensitive for debug output.
+  grant. The decision transaction checks that the selected callback is still registered before
+  issuing a code or redirecting a denial. If it has been removed the browser shows the problem page.
+  The approval redirect carries `code`, `state` and `iss` with `Referrer-Policy: no-referrer` and
+  `Cache-Control: private, no-store`. Every callback redirect marks its `Location` header sensitive
+  for debug output.
 - `deny` redirects with `error=access_denied`. `switch` signs the person out and returns to the page.
 - A guest's "Log in" link is `GET /oauth/authorize/{pending}/continue`, a route behind the framework's
   `Authenticate` middleware. The middleware stores the page as the intended URL and sends the guest to the
@@ -316,11 +326,12 @@ MiniJinja, so it enables the framework's `minijinja` feature (on by default in t
   first; any failure after that (expired, wrong redirect URI, wrong verifier, wrong resource, revoked
   grant) leaves it spent, and the client starts a new authorization. Verifiers are 43 to 128 characters of
   the RFC 7636 alphabet. A challenge is exactly 43 base64url characters. The code and grant must agree
-  on the scope set, and the token carries exactly the approved scopes.
-- `refresh_token`: `refresh_token`, optional `resource` and `scope`. Scopes and resource belong to the
-  grant, not to each token: a `scope` that asks for more than the grant has is refused with
-  `invalid_scope`, and a narrower one is answered with the grant's scopes, named in the response's
-  `scope`. A `resource` other than the configured one is `invalid_target`.
+  on the scope set, and the token carries exactly the approved scopes. If the code's callback is no
+  longer registered, the code is spent and the exchange returns `invalid_grant`.
+- `refresh_token`: `refresh_token`, optional `resource` and `scope`. Omit `scope` or send the exact
+  approved set in any order. Wider and narrower sets return `invalid_scope`. For a narrower set the
+  description explains that the server issues the grant's full scopes. A `resource` other than the
+  configured one is `invalid_target`.
 - Answer: `{"access_token", "token_type": "Bearer", "expires_in", "refresh_token", "scope"}` with
   `Cache-Control: no-store`.
 
@@ -352,7 +363,7 @@ that disconnects leaves nothing usable behind. It answers `200 {}` whether or no
 | `code_ttl_seconds` | `MCP_OAUTH_CODE_TTL` | `300` | |
 | `pending_ttl_seconds` | `MCP_OAUTH_PENDING_TTL` | `1800` | How long the approval page waits |
 | `metadata_cache_hours` | `MCP_OAUTH_METADATA_CACHE_HOURS` | `24` | CIMD cache |
-| `metadata_max_stale_hours` | `MCP_OAUTH_METADATA_MAX_STALE_HOURS` | `168` | How long a cached document may stand in when a refresh fails for a transient reason |
+| `metadata_max_stale_hours` | `MCP_OAUTH_METADATA_MAX_STALE_HOURS` | `168` | How long cached metadata may stand in during a refresh or after a transient failure |
 | `retention_days` | `MCP_OAUTH_RETENTION_DAYS` | `90` | Revoked grants kept for the connections history |
 | `token_prefix` | `MCP_OAUTH_TOKEN_PREFIX` | `mcp_` | Gives `mcp_at_`, `mcp_rt_`, `mcp_ac_`, for secret scanners |
 | `client_id_prefix` | `MCP_OAUTH_CLIENT_ID_PREFIX` | `mcp_c_` | DCR client IDs |
@@ -406,7 +417,7 @@ version.
 - **Outages.** A store error while checking a token gives 503, never 401, so clients keep their tokens.
 - **Concurrency.** Two refreshes of one token, two approvals of one pending request and two exchanges of
   one code: exactly one succeeds, on every supported database.
-- **Logging.** Tokens, codes, verifiers and `Location` headers carrying a code are never logged. Every type
+- **Logging.** Tokens, codes, verifiers and callback `Location` headers are never logged. Every type
   that holds a credential redacts it in `Debug`.
 - **Clock.** All expiry arithmetic saturates. Times are UTC.
 - **Suspension.** `can_use` runs on every protected request, so a refused user's tokens stop working at

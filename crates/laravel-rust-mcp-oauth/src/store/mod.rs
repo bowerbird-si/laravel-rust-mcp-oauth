@@ -154,6 +154,8 @@ impl Store {
             self.table(CLIENT).insert_or_ignore(row).await?;
         }
 
+        // A conditional write may lose to another writer. Return only the current writer row,
+        // never the metadata supplied by this fetch.
         Ok(self
             .find_client(id)
             .await?
@@ -390,7 +392,8 @@ impl Store {
     /// Claim a pending approval and either record denial or issue its grant and code.
     ///
     /// An error from `decide` rolls back the claim. Returning `Ok(None)` consumes the request
-    /// as a denial. The pending record passed to the decision has its expiry set to the claim time.
+    /// as a denial. A removed callback consumes the request without a decision or a redirect.
+    /// The pending record passed to the decision has its expiry set to the claim time.
     pub async fn decide_pending(
         &self,
         id: &str,
@@ -412,6 +415,16 @@ impl Store {
                 .first::<Pending>()
                 .await?
                 .ok_or_else(|| laravel::Error::msg("the claimed OAuth approval disappeared"))?;
+            let client = self
+                .row(CLIENT, pending.client_id.as_str())
+                .lock_for_update()
+                .first::<Client>()
+                .await?;
+            if !client.is_some_and(|client| client.matches_redirect(&pending.authorization.redirect_uri)) {
+                row.delete().await?;
+                return Ok(None);
+            }
+
             let approved = if let Some(approval) = decide(&pending)? {
                 let grant = self
                     .reuse_grant(
@@ -484,8 +497,9 @@ impl Store {
     /// Spend the code by digest and issue a pair in the same transaction.
     ///
     /// The callback validates client, redirect, verifier and resource against the claimed code
-    /// and active grant. Returning `None` commits a spent code. A second attempt revokes the
-    /// previously issued tokens.
+    /// and active grant. The store checks that the code's callback is still registered before
+    /// calling it. Returning `None` commits a spent code. A second attempt revokes the previously
+    /// issued tokens.
     pub async fn exchange_code(
         &self,
         hash: &Digest,
@@ -503,14 +517,31 @@ impl Store {
             let Some(code) = row.lock_for_update().first::<Code>().await? else {
                 return Ok(CodeExchange::Missing);
             };
-            let grant = self.lock_active_grant(&code.grant_id).await?;
             if !won {
+                self.lock_active_grant(&code.grant_id).await?;
                 self.revoke_code_token_rows(code.id, now).await?;
                 return Ok(CodeExchange::Replayed);
             }
-            let pair = grant
-                .filter(|_| code.expires_at > now)
-                .and_then(|grant| issue(&code, &grant));
+            if code.expires_at <= now {
+                return Ok(CodeExchange::Rejected);
+            }
+
+            // Lock in the same order as approval: client, then grant.
+            let grant_client = self.active_grant(&code.grant_id).select(["mcp_oauth_client_id"]);
+            let client = self
+                .table(CLIENT)
+                .filter(col("id").is_in(grant_client))
+                .lock_for_update()
+                .first::<Client>()
+                .await?;
+            let pair = match client {
+                Some(client) if client.matches_redirect(&code.authorization.redirect_uri) => self
+                    .lock_active_grant(&code.grant_id)
+                    .await?
+                    .filter(|grant| grant.client_id == client.id)
+                    .and_then(|grant| issue(&code, &grant)),
+                _ => None,
+            };
             match pair {
                 Some(pair) => Ok(CodeExchange::Issued(
                     self.insert_token_row(&code.grant_id, Some(code.id), &pair, now)

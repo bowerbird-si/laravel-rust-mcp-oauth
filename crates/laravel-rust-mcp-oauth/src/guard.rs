@@ -201,7 +201,7 @@ impl McpGrant {
         &self.client_id
     }
 
-    /// The client family recorded at approval.
+    /// The analytics family recorded at approval. Use the grant ID or user for enforcement.
     pub fn client_family(&self) -> &str {
         &self.client_family
     }

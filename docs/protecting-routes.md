@@ -57,7 +57,7 @@ pub async fn list_projects(#[extract] user: McpUser<User>, #[extract] grant: Mcp
 ```
 
 - `McpUser<U>` is the user the middleware already checked. It costs no extra query.
-- `grant.client_family()` names the assistant ("claude", "chatgpt", …) from evidence the client can't fake, unlike the `clientInfo` it sends in `initialize`. Use it for logs and rate limits.
+- `grant.client_family()` is an analytics label from a known CIMD client ID or selected known callback. Other clients are labeled `other`. Use `grant.id()` or the authenticated user for enforcement such as rate limits.
 - On a route without `McpAuthenticate` both extractors fail with a 500 that names the middleware.
 
 ### Tools for some scopes only

@@ -73,7 +73,7 @@ The crate ships two MiniJinja views: `mcp-oauth::approve` and `mcp-oauth::proble
 | `sign_in_url`, `register_url` | The guest links |
 | `decide_url`, `csrf_token` | The form: `POST` to `decide_url` with `_token` and `decision` set to `approve`, `deny` or `switch` |
 
-`problem` gets `error_description`. It shows when the request can't be trusted enough to send the person back to the app, such as an unknown client or a callback the client never registered.
+`problem` gets `error_description`. It shows when the request can't be trusted enough to send the person back to the app, such as an unknown client or a callback that was never registered or has since been removed.
 
 The page is sent with `Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options: DENY`, `Cache-Control: private, no-store` and `Referrer-Policy: same-origin`, so it can't be framed or cached. Keep the form's `_token` field: the framework's CSRF check protects it.
 

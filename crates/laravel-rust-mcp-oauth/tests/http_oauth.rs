@@ -14,6 +14,7 @@ use laravel::{
     testing::{MakesHttpRequests, TestResponse},
 };
 use laravel_rust_mcp_oauth::{
+    McpOAuth,
     clients::ClientRegistry,
     events::{GrantCreated, GrantRevoked, RefreshTokenReplayed, RevocationReason},
     fetch::{FakeDocuments, FetchError},
@@ -58,7 +59,7 @@ struct Users;
 impl UserProvider for Users {
     type User = User;
     async fn find(&self, id: &String) -> laravel::Result<Option<User>> {
-        Ok(["jane", "other", "blocked"]
+        Ok(["jane", "other", "blocked", "callback-removed"]
             .into_iter()
             .find(|candidate| candidate == id)
             .map(User))
@@ -102,7 +103,12 @@ fn provider() -> McpOAuthServiceProvider<Users> {
             name: "Jane Van Placeholder".into(),
             email: "jane@app.example".into(),
         })
-        .can_approve(|user: User| async move { Ok(user.0 != "blocked") })
+        .can_approve(|user: User| async move {
+            if user.0 == "callback-removed" {
+                set_cimd_callback("https://client.example/replacement").await;
+            }
+            Ok(user.0 != "blocked")
+        })
         .on_grant(|grant| async move {
             let store = laravel::resolve::<Store>().await?;
             assert!(store.find_active_grant(&grant.id).await.unwrap().is_some());
@@ -351,7 +357,7 @@ async fn cimd_and_dcr_complete_the_flow_and_revoke_the_grant(app: Application) {
         assert_eq!(pair["scope"], "mcp offline_access");
         assert!(string(&pair, "access_token").starts_with("mcp_at_"));
         assert!(string(&pair, "refresh_token").starts_with("mcp_rt_"));
-        let issued = refresh(&app, id, string(&pair, "refresh_token"), &[("scope", "mcp")]).await;
+        let issued = refresh(&app, id, string(&pair, "refresh_token"), &[]).await;
         let issued = issued
             .assert_ok()
             .assert_header("cache-control", "no-store")
@@ -424,6 +430,93 @@ async fn an_approval_redirect_redacts_the_code_in_debug(app: Application) {
     let params = parameters(&response);
     assert!(response.headers()["location"].is_sensitive());
     assert!(!format!("{response:?}").contains(&params["code"]));
+}
+
+#[laravel::test(app = application)]
+async fn a_denial_redirect_redacts_state_in_debug(app: Application) {
+    let state = "unique-denied-callback-state";
+    let path = pending(&app, CIMD, CALLBACK, &[("state", state)]).await;
+    let response = decide(&app, &path, &User("jane"), "deny").await;
+    response.assert_status(303);
+    let params = parameters(&response);
+    assert_eq!(params["error"], "access_denied");
+    assert_eq!(params["state"], state);
+    assert!(response.headers()["location"].is_sensitive());
+    assert!(!format!("{response:?}").contains(state));
+}
+
+async fn set_cimd_callback(callback: &str) {
+    let store = laravel::resolve::<Store>().await.unwrap();
+    let client = store.find_client(CIMD).await.unwrap().unwrap();
+    store
+        .upsert_cimd_client(
+            &laravel_rust_mcp_oauth::store::ClientMetadata {
+                client_id: client.client_id,
+                name: client.name,
+                client_uri: client.client_uri,
+                logo_uri: client.logo_uri,
+                family: client.family,
+                redirect_uris: vec![callback.to_owned()],
+            },
+            laravel::now().timestamp(),
+        )
+        .await
+        .unwrap();
+}
+
+#[laravel::test(app = application)]
+async fn approval_refuses_a_callback_removed_during_the_approval_hook(app: Application) {
+    let events = event::fake();
+    let path = pending(&app, CIMD, CALLBACK, &[]).await;
+    decide(&app, &path, &User("callback-removed"), "approve")
+        .await
+        .assert_status(400)
+        .assert_header_missing("location")
+        .assert_see("Connection problem");
+    events
+        .assert_not_dispatched::<GrantCreated>()
+        .assert_not_dispatched::<GrantHookCalled>();
+}
+
+#[laravel::test(app = application)]
+async fn code_exchange_refuses_a_callback_removed_after_approval(app: Application) {
+    let code = code(&app, CIMD, CALLBACK, &[]).await;
+    set_cimd_callback("https://client.example/replacement").await;
+    oauth_error(&exchange(&app, CIMD, &code, &[]).await, 400, "invalid_grant");
+
+    set_cimd_callback(CALLBACK).await;
+    oauth_error(&exchange(&app, CIMD, &code, &[]).await, 400, "invalid_grant");
+}
+
+#[laravel::test(app = application)]
+async fn refresh_rejects_strict_subsets_without_spending_the_token(app: Application) {
+    let code = code(&app, CIMD, CALLBACK, &[]).await;
+    let pair = exchange(&app, CIMD, &code, &[]).await.assert_ok().json();
+    let token = string(&pair, "refresh_token");
+
+    let response = refresh(&app, CIMD, token, &[("scope", "mcp")]).await;
+    oauth_error(&response, 400, "invalid_scope");
+    response.assert_json_path("error_description", "This server issues the grant's full scopes.");
+    let wider = refresh(&app, CIMD, token, &[("scope", "mcp offline_access extra")]).await;
+    oauth_error(&wider, 400, "invalid_scope");
+    let rotated = refresh(&app, CIMD, token, &[("scope", "offline_access mcp")])
+        .await
+        .assert_ok()
+        .assert_json_path("scope", "mcp offline_access")
+        .json();
+    refresh(&app, CIMD, string(&rotated, "refresh_token"), &[])
+        .await
+        .assert_ok()
+        .assert_json_path("scope", "mcp offline_access");
+}
+
+#[laravel::test(app = application)]
+async fn connections_expose_the_approved_scopes(app: Application) {
+    let code = code(&app, CIMD, CALLBACK, &[]).await;
+    exchange(&app, CIMD, &code, &[]).await.assert_ok();
+    let connections = McpOAuth::connections(&User("jane")).await.unwrap();
+    assert_eq!(connections.len(), 1);
+    assert_eq!(connections[0].scopes, ["mcp", "offline_access"]);
 }
 
 #[laravel::test(app = application)]

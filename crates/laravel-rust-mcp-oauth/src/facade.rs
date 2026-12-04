@@ -42,6 +42,7 @@ impl McpOAuth {
                     id: grant.id,
                     app_name: verified_name.map_or_else(|| unverified_name(&client), str::to_owned),
                     family: grant.family,
+                    scopes: grant.scopes,
                     verified: verified_name.is_some(),
                     created_at: grant.created_at,
                     last_used_at: grant.last_used_at,
@@ -93,6 +94,8 @@ pub struct Connection {
     pub app_name: String,
     /// The family recorded when the grant was approved.
     pub family: String,
+    /// Scopes approved for this grant.
+    pub scopes: Vec<String>,
     /// Whether the registration identifies a known client.
     pub verified: bool,
     /// When the connection was approved.

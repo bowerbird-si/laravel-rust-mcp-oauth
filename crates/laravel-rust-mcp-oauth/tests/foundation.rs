@@ -359,55 +359,42 @@ async fn grant_reuse_and_revoke_all() {
     assert_eq!(events.dispatched::<GrantRevoked>().len(), 2);
 }
 
-#[tokio::test]
-async fn account_keys_and_client_ids_keep_their_trailing_spaces() {
-    // The optional URLs point at dedicated test databases.
-    let mut urls = vec!["sqlite::memory:".to_owned()];
-    if cfg!(feature = "postgres") {
-        urls.extend(std::env::var("TEST_POSTGRES_URL").ok());
-    }
-    if cfg!(feature = "mysql") {
-        urls.extend(std::env::var("TEST_MYSQL_URL").ok());
-    }
-    for database in urls {
-        let app = builder().with_env("DATABASE_URL", database).create();
-        app.command("migrate --force").await.assert_successful();
-        app.scope(async || {
-            let store = laravel::resolve::<Store>().await.unwrap();
-            let public_id = format!("mcp_c_{}", laravel::str::ulid());
-            let padded_id = format!("{public_id} ");
-            let client_id = store.insert_dcr_client(&client(&public_id), now()).await.unwrap();
-            assert!(store.find_client(&padded_id).await.unwrap().is_none());
-            let padded_client = store.insert_dcr_client(&client(&padded_id), now()).await.unwrap();
-            assert_ne!(client_id, padded_client);
+async fn trailing_spaces_are_significant(app: Application) {
+    app.scope(async || {
+        let store = laravel::resolve::<Store>().await.unwrap();
+        let public_id = format!("mcp_c_{}", laravel::str::ulid());
+        let padded_id = format!("{public_id} ");
+        let client_id = store.insert_dcr_client(&client(&public_id), now()).await.unwrap();
+        assert!(store.find_client(&padded_id).await.unwrap().is_none());
+        let padded_client = store.insert_dcr_client(&client(&padded_id), now()).await.unwrap();
+        assert_ne!(client_id, padded_client);
 
-            let account = format!("account-{}", laravel::str::ulid());
-            let padded = format!("{account} ");
-            let first = store
-                .create_or_reuse_grant(&account, &client_id, "example", &[], now())
+        let account = format!("account-{}", laravel::str::ulid());
+        let padded = format!("{account} ");
+        let first = store
+            .create_or_reuse_grant(&account, &client_id, "example", &[], now())
+            .await
+            .unwrap();
+        let second = store
+            .create_or_reuse_grant(&padded, &client_id, "example", &[], now())
+            .await
+            .unwrap();
+        assert_ne!(first.id, second.id);
+        for (key, grant) in [(&account, first), (&padded, second.clone())] {
+            let connections = store.connections(key).await.unwrap();
+            assert_eq!(connections.len(), 1);
+            assert_eq!(connections[0].grant.id, grant.id);
+        }
+        assert_eq!(
+            store
+                .revoke_all(&account, RevocationReason::Application, now())
                 .await
-                .unwrap();
-            let second = store
-                .create_or_reuse_grant(&padded, &client_id, "example", &[], now())
-                .await
-                .unwrap();
-            assert_ne!(first.id, second.id);
-            for (key, grant) in [(&account, first), (&padded, second.clone())] {
-                let connections = store.connections(key).await.unwrap();
-                assert_eq!(connections.len(), 1);
-                assert_eq!(connections[0].grant.id, grant.id);
-            }
-            assert_eq!(
-                store
-                    .revoke_all(&account, RevocationReason::Application, now())
-                    .await
-                    .unwrap(),
-                1
-            );
-            assert!(store.find_active_grant(&second.id).await.unwrap().is_some());
-        })
-        .await;
-    }
+                .unwrap(),
+            1
+        );
+        assert!(store.find_active_grant(&second.id).await.unwrap().is_some());
+    })
+    .await;
 }
 
 #[laravel::test(app = application)]
@@ -965,6 +952,13 @@ macro_rules! storage_tests {
                     .run(builder(), false, |app| async move {
                         app.scope(grant_reuse_and_revoke_all).await;
                     })
+                    .await;
+            }
+
+            #[tokio::test]
+            async fn account_keys_and_client_ids_keep_their_trailing_spaces() {
+                $backend
+                    .run(builder(), false, trailing_spaces_are_significant)
                     .await;
             }
 

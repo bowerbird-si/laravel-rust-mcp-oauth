@@ -179,39 +179,22 @@ pub fn identify(
     Verdict::Unreviewed { source }
 }
 
-/// Return an analytics family. When evidence is absent, the result can come from the claimed name.
+/// Return the analytics family of a known CIMD client ID or selected known callback, or `"other"`.
+///
+/// The claimed name does not affect the family.
 ///
 /// ```
 /// use laravel_rust_mcp_oauth::protocol::known_clients::{built_in, family};
-/// assert_eq!(family("client_01", Some("Claude Code Helper"), "http://localhost/callback", &built_in()), "claude-code");
+/// assert_eq!(family("client_01", Some("Claude Code Helper"), "http://localhost/callback", &built_in()), "other");
 /// ```
 pub fn family(
     client_id: &str,
-    client_name: Option<&str>,
+    _client_name: Option<&str>,
     selected_redirect: &str,
     known: &[KnownClient],
 ) -> String {
-    let source = client_source(client_id);
-    if let Some((client, _)) = evidence(client_id, selected_redirect, known, source) {
-        return client.family.clone();
-    }
-
-    if let Some(name) = client_name {
-        let protected = known
-            .iter()
-            .map(|client| client.name.as_str())
-            .collect::<Vec<_>>();
-        if let Some(matched) = names::lookalike_of(name, &protected)
-            && let Some(client) = known.iter().find(|client| client.name == matched)
-        {
-            return client.family.clone();
-        }
-        let slug = slug(name);
-        if !slug.is_empty() {
-            return format!("other-{slug}");
-        }
-    }
-    "other".to_owned()
+    evidence(client_id, selected_redirect, known, client_source(client_id))
+        .map_or_else(|| "other".to_owned(), |(client, _)| client.family.clone())
 }
 
 fn client_source(client_id: &str) -> Source {
@@ -413,20 +396,20 @@ mod tests {
     }
 
     #[test]
-    fn analytics_name_matches_do_not_verify_an_identity() {
+    fn lookalike_names_have_the_other_family() {
         let known = built_in();
         assert_eq!(
             family("client_01", Some("App"), CLAUDE_CALLBACK, &known),
             "claude"
         );
-        assert_eq!(family("client_01", Some("VS Code"), UNRELATED, &known), "vscode");
+        assert_eq!(family("client_01", Some("VS Code"), UNRELATED, &known), "other");
         assert_eq!(
             family("client_01", Some("Gemini CLI"), UNRELATED, &known),
-            "gemini-cli"
+            "other"
         );
         assert_eq!(
             family("client_01", Some("Example: App"), UNRELATED, &known),
-            "other-example-app"
+            "other"
         );
         assert_eq!(family("client_01", Some("東京"), UNRELATED, &known), "other");
         assert_eq!(
