@@ -9,9 +9,8 @@ competing design exists. Its README says OAuth isn't included.
 
 ## Decision
 
-The crate doesn't depend on a framework `mcp` feature and has no MCP type in its public API. A CI job
-builds an example against the first-party branch, pinned to a commit and resolved against the crate's
-framework version. It doesn't block releases until a framework release includes MCP.
+The crate doesn't depend on a framework `mcp` feature and has no MCP type in its public API. The first-party examples show intended usage once a framework release includes MCP.
+Compatibility is still unverified.
 
 ## Consequences
 

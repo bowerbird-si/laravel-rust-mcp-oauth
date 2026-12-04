@@ -1,10 +1,10 @@
 [package]
 name = "laravel-rust-mcp-oauth"
-description = "OAuth 2.1 sign-in for MCP servers in Laravel for Rust: discovery, client registration (CIMD and DCR), an approval page, rotating tokens and route middleware. Community package, not affiliated with Laravel."
+description = "OAuth 2.1 sign-in for Model Context Protocol (MCP) servers in Laravel for Rust: discovery, client registration (CIMD and DCR), an approval page, rotating tokens and route middleware. Community package, not affiliated with Laravel."
 documentation = "https://docs.rs/laravel-rust-mcp-oauth"
 readme = "README.md"
-keywords = ["laravel", "mcp-oauth"]
-categories = ["web-programming"]
+keywords = ["laravel", "mcp", "oauth", "model-context", "authorization"]
+categories = ["authentication", "web-programming::http-server"]
 include = ["src/**", "database/migrations/**", "resources/views/**", "examples/**", "README.md", "LICENSE", "Cargo.toml", "build.rs"]
 version.workspace = true
 edition.workspace = true

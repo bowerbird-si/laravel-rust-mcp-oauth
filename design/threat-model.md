@@ -39,7 +39,7 @@ test names are listed in `docs/security.md` once they exist.
 | SSRF through CIMD | HTTPS on 443 only; public addresses only, checked after resolution; connection pinned to the checked address; no redirects, proxies or cookies; 5 s and 10 KB caps; local names refused |
 | Metadata or resource poisoned by a forged `Host` | Every advertised URL comes from `APP_URL` and config |
 | DNS rebinding against the MCP route | The `Origin` check compares against `APP_URL`, never `Host` |
-| Endpoint flooding, CIMD fetch amplification | Per-address limits on authorize (checked before any fetch), register and token; per-account limits on approvals |
+| Endpoint flooding, CIMD fetch amplification | Per-address limits on authorize (checked before any fetch), register, token and revoke; per-account limits on approvals |
 | Database leak | Only SHA-256 digests of codes and tokens are stored; tokens are 256-bit random, so digests can't be reversed |
 | Secrets in logs | Tokens, codes and verifiers are redacted in debug output. Every callback `Location` header is marked sensitive, including errors and denials that carry state |
 | Suspended or deleted user keeps access | `can_use` on every protected request; `revoke_all` for suspension, password changes and deletion; token, grant and user read from the writer, so a lagging replica can't resurrect them |

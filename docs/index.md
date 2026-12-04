@@ -13,7 +13,7 @@ The crate gives your application:
 - `McpAuthenticate`, middleware for your MCP route, and the `McpGrant` and `McpUser` extractors;
 - a connections API for a "connected apps" page, events, commands and test helpers.
 
-It doesn't serve MCP itself. It protects whichever MCP server you use: Laravel's first-party MCP, an `rmcp` service or your own handler.
+It works today with any route handler, including an `rmcp` service. The middleware is designed for [Laravel's first-party MCP server](https://github.com/laravel/rust-framework/pull/321), which is unreleased, and compatibility is still unverified.
 
 | If you want to… | Read |
 | --- | --- |

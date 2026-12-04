@@ -6,7 +6,10 @@ use laravel_rust_mcp_oauth::protocol::scope::{granted, join, narrow, parse};
 use libfuzzer_sys::fuzz_target;
 
 fn words(line: &str) -> Vec<String> {
-    line.split(' ').filter(|word| !word.is_empty()).map(str::to_owned).collect()
+    line.split(' ')
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn assert_unique(scopes: &[String]) {
@@ -34,12 +37,14 @@ fuzz_target!(|text: &str| {
         let chosen = granted(request, &configured);
         let known = request.and_then(|scopes| parse(scopes).ok()).unwrap_or_default();
         for scope in &chosen {
-            let allowed = configured.contains(scope) || (scope == "offline_access" && known.contains(scope));
+            let allowed = configured.contains(scope)
+                || (scope == "offline_access"
+                    && (request.is_none_or(str::is_empty) || known.contains(scope)));
             assert!(allowed, "granted unconfigured scope {scope:?}");
         }
         if configured.is_empty() {
             assert!(chosen.iter().all(|scope| scope == "offline_access"));
-        } else {
+        } else if configured.iter().any(|scope| scope != "offline_access") {
             assert!(!chosen.is_empty(), "granted nothing despite a default");
         }
         let configured_unique: HashSet<_> = configured.iter().collect();

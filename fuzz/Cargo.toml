@@ -77,3 +77,10 @@ path = "fuzz_targets/fetch_url.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "resource"
+path = "fuzz_targets/resource.rs"
+test = false
+doc = false
+bench = false

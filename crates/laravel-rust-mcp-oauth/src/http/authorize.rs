@@ -207,15 +207,19 @@ fn authorization_data(
         })
         .ok_or_else(|| Failure::request("A valid S256 code challenge is required."))?;
     resource::check(argument(input, "resource"), &urls.resource).map_err(|_| Failure::target())?;
-    let requested = argument(input, "scope");
+    let requested = argument(input, "scope").filter(|value| !value.is_empty());
     if requested.is_some_and(|value| scope::parse(value).is_err()) {
+        return Err(Failure::scope());
+    }
+    let scopes = scope::granted(requested, &config.scopes);
+    if scopes.is_empty() {
         return Err(Failure::scope());
     }
     Ok(Authorization {
         redirect_uri: redirect.to_owned(),
         code_challenge: challenge.to_owned(),
         resource: Some(urls.resource.clone()),
-        scopes: scope::granted(requested, &config.scopes),
+        scopes,
     })
 }
 

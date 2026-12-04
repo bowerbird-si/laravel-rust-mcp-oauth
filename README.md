@@ -6,7 +6,7 @@
 
 OAuth 2.1 sign-in for MCP servers in [Laravel for Rust](https://github.com/laravel/rust-framework), so people can connect your app to Claude, ChatGPT, Cursor, VS Code and other AI assistants with their normal account and one click, instead of pasting an API key.
 
-It gives your application the discovery documents assistants look for, client registration with Client ID Metadata Documents and dynamic registration, an approval page that uses your own sign-in, rotating tokens with replay detection, and `McpAuthenticate`, middleware that protects your MCP route. It works with Laravel's first-party MCP server, an `rmcp` service or your own handler.
+It gives your application the discovery documents assistants look for, client registration with Client ID Metadata Documents and dynamic registration, an approval page that uses your own sign-in, rotating tokens with replay detection, and `McpAuthenticate`, middleware that protects your MCP route. It works today with any route handler, including an `rmcp` service. The middleware is designed for [Laravel's first-party MCP server](https://github.com/laravel/rust-framework/pull/321), which is unreleased, and compatibility is still unverified.
 
 **Status:** in development, not released yet.
 
@@ -81,11 +81,11 @@ CI compiles it. It needs your database and a signed-in user to run. Then `larave
 
 ## What happens when an assistant connects
 
-1. It calls your MCP route without a token and gets `401` with `WWW-Authenticate: Bearer resource_metadata="…"`.
+1. It calls your MCP route without a token and gets `401` with `WWW-Authenticate: Bearer resource_metadata="…", scope="mcp offline_access"` by default.
 2. It reads the two discovery documents and registers, by metadata document or dynamic registration.
 3. It opens your approval page in the browser. The person logs in with your normal sign-in and clicks **Connect**.
-4. It exchanges the one-time code (PKCE S256) for an access token and a refresh token, and calls your MCP route with them.
-5. Every hour it refreshes. Each refresh rotates the pair; an old refresh token coming back revokes the connection.
+4. It exchanges the one-time code (PKCE S256) for an access token and calls your MCP route with it. It also receives a refresh token if the grant includes `offline_access`, which is granted by default when the authorization request omits scopes.
+5. When the access token expires, the assistant can use the refresh token to get a new pair. A brief retry window lets it recover a lost response. Reuse outside the window revokes the grant if the reused token is still within its lifetime.
 
 ## Installation and configuration
 
@@ -100,7 +100,7 @@ See the [guide](docs/index.md): [getting started](docs/getting-started.md), [pro
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-161 tests · 9 fuzz targets (counted by `kit readme`)
+170 tests · 10 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 ## Contributing

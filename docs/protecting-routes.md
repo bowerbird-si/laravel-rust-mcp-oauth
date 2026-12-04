@@ -28,7 +28,7 @@ It checks everything before your MCP server runs. An MCP server turns errors ins
 
 | Case | Status | `WWW-Authenticate` |
 | --- | --- | --- |
-| No token | 401 | `Bearer resource_metadata="…", scope="…"` |
+| No token | 401 | `Bearer resource_metadata="…", scope="mcp offline_access"` |
 | Invalid, expired or revoked token, or a user `can_use` refuses | 401 | the same, with `error="invalid_token"` and a description |
 | A required scope is missing | 403 | `Bearer error="insufficient_scope", scope="<missing>", resource_metadata="…"` |
 | The database can't be read | 503 | none; `Retry-After: 5` |
@@ -40,11 +40,11 @@ It allows the headers `authorization`, `content-type`, `mcp-protocol-version`, `
 `last-event-id`, with a 600-second preflight cache lifetime. Other `OPTIONS` requests receive 204 without
 CORS headers.
 
-Set the description of the 401 with `MCP_OAUTH_UNAUTHORIZED_MESSAGE`.
+The 401 challenge lists the route's required scopes or, when the route has none, the configured scopes. It always includes `offline_access` once. Set the description of the 401 with `MCP_OAUTH_UNAUTHORIZED_MESSAGE`.
 
 ## The grant and the user in your tools
 
-`McpGrant` and `McpUser<U>` are extractors. They work in route handlers and in first-party MCP tools, where custom extractors are marked `#[extract]`:
+`McpGrant` and `McpUser<U>` work in route handlers, including handlers serving `rmcp`. The middleware is designed for [Laravel's first-party MCP server](https://github.com/laravel/rust-framework/pull/321), which is unreleased, and compatibility is still unverified. This example shows how tools are intended to use `#[extract]` once that server ships.
 
 ```rust
 use laravel_rust_mcp_oauth::{McpGrant, McpUser};
@@ -62,7 +62,7 @@ pub async fn list_projects(#[extract] user: McpUser<User>, #[extract] grant: Mcp
 
 ### Tools for some scopes only
 
-First-party MCP's `when` hides a tool unless a condition holds. The condition can take the grant:
+In the proposed first-party MCP API, `when` hides a tool unless its condition passes. This example shows the intended usage with a grant once the server ships.
 
 ```rust
 #[mcp::tool(when = can_write)]
@@ -79,7 +79,7 @@ A hidden tool answers a direct call with JSON-RPC `-32602`, not an HTTP 403. Whe
 
 On Laravel for Rust 0.2 a package can't mark a request as authenticated, so `Auth<User>` doesn't see the MCP user yet. Use `McpUser<U>`. Once a framework release lets packages set the request user (laravel/rust-framework#340), `McpAuthenticate` will set it too.
 
-`McpTokens<U>` is also available as a request guard, for routes with no guest methods:
+`McpTokens<U>` is also available as a request guard for routes with no guest methods. A token store outage returns HTTP 503 with `Retry-After: 5`.
 
 ```rust
 route.middleware(Authenticate::via::<McpTokens<User>>())

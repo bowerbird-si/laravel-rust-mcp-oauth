@@ -20,8 +20,9 @@ route middleware for that:
 It is for applications that serve an MCP endpoint and want people to connect it to their AI assistant
 with a sign-in and an approval click, instead of pasting an API key.
 
-It doesn't serve MCP itself. It protects any route: Laravel's first-party MCP server, an `rmcp` service or
-a hand-written JSON-RPC handler.
+It protects any route handler, including routes serving `rmcp`. The middleware is designed for
+[Laravel's first-party MCP server](https://github.com/laravel/rust-framework/pull/321), which is
+unreleased, and compatibility is still unverified.
 
 ## Public API
 
@@ -46,13 +47,13 @@ The provider takes hooks, all optional:
 
 ```rust
 McpOAuthServiceProvider::<model::Users<User>>::new()
-    .can_approve(|user: &User| async move { Ok(user.email_verified_at.is_some()) }) // who may approve
-    .can_use(|user: &User| async move { Ok(!user.suspended) })                     // checked on every MCP request
+    .can_approve(|user: User| async move { Ok(user.email_verified_at.is_some()) }) // who may approve
+    .can_use(|user: User| async move { Ok(!user.suspended) })                     // checked on every MCP request
     .register_url("/register")                 // where a guest on the approval page creates an account
-    .on_grant(|grant: &McpGrant| async move { Ok(()) })                            // after an approval
+    .on_grant(|grant: laravel_rust_mcp_oauth::store::Grant| async move { Ok(()) })                            // after an approval
     .known_client(KnownClient::cimd("https://example.com/oauth/client.json", "Example")
         .redirect("https://example.com/callback"))
-    .user_display(|user: &User| UserDisplay::new(&user.name, &user.email)) // the framework's Authenticatable has only an ID
+    .user_display(|user: &User| UserDisplay { name: user.name.clone(), email: user.email.clone() }) // the framework's Authenticatable has only an ID
     .scope_label("mcp", "Read your projects")  // the approval page's wording per scope
     .protect_name("Example Corp")              // more names an unreviewed app may not imitate
 ```
@@ -108,7 +109,9 @@ Answers:
 
 Every answer carries `Cache-Control: no-store` and a JSON body
 `{"error": "...", "error_description": "..."}`. A 401 without a token has no `error` attribute in the
-header (RFC 6750 §3.1). Quoted strings in the header are escaped.
+header (RFC 6750 §3.1). The 401 scope lists the route's required scopes when set and otherwise the
+configured scopes. It appends `offline_access` and lists each scope once. Quoted strings in the header
+are escaped.
 
 ### Use the grant
 
@@ -195,7 +198,7 @@ async fn expired_tokens_are_refused(app: Application) -> laravel::Result<()> {
 | `GET /oauth/authorize` | `web` | Validates the request, stores a pending approval, redirects to it |
 | `GET`, `POST /oauth/authorize/{pending}` | `web` | The approval page and the decision |
 | `POST /oauth/token` | no group | `authorization_code` and `refresh_token` |
-| `POST /oauth/revoke` | no group | RFC 7009; always `200 {}` for a well-formed request |
+| `POST /oauth/revoke` | no group | RFC 7009; `200 {}` for known and unknown tokens, subject to the per-address rate limit |
 
 "No group" means `routing().routes(..)`: no `/api` prefix, no session, no CSRF. The `/oauth` prefix is
 configurable. Every advertised URL is built from `APP_URL` and config, never from the request's `Host` or
@@ -273,8 +276,10 @@ Authorization-server metadata:
 - Until the client and redirect URI are trusted, errors show the problem page and never redirect.
 - After that, errors redirect to `redirect_uri` with `error`, `error_description`, `state` and `iss`.
 - `resource`, when sent, must equal the configured resource (RFC 8707). Otherwise `invalid_target`.
-- Unknown scopes are dropped. No known scope left means the default scope. `offline_access` is granted
-  when asked for.
+- An omitted or empty `scope` grants the default scope and `offline_access`.
+- In an explicit list, unknown scopes are dropped and `offline_access` is granted only when requested.
+  If no recognized scope remains, use the first configured scope other than `offline_access`. If there
+  is no such scope, return `invalid_scope`.
 - The rate limit per address is checked before any metadata document is fetched.
 
 The pending approval is stored and the browser is redirected to `/oauth/authorize/{pending}`. Its ID is a
@@ -286,6 +291,7 @@ The view `mcp-oauth::approve` gets plain data:
 
 ```rust
 pub struct ApprovalView {
+    pub service_name: String,     // the application name from APP_NAME
     pub app: AppDisplay,           // name, verdict (Verified | LocalProgram | Unreviewed | Lookalike), host, local
     pub user: Option<UserDisplay>, // name and email of the signed-in person, or None for a guest
     pub available: bool,           // can_approve's answer
@@ -343,18 +349,24 @@ MiniJinja, so it enables the framework's `minijinja` feature (on by default in t
   narrower sets return `invalid_scope`. For a narrower set the description explains that the server
   issues the grant's full scopes. A `resource` other than the configured one is `invalid_target`.
 - Answer: `{"access_token", "token_type": "Bearer", "expires_in", "refresh_token", "scope"}` with
-  `Cache-Control: no-store`.
+  `Cache-Control: no-store`. The server includes `refresh_token` only when the grant includes
+  `offline_access`. Omitted or empty authorization scopes include it by default.
 
 Refresh rotation, per refresh token: `active` → used → `rotated` → after the grace window → `spent`.
 
 - A rotated token presented again **inside** the grace window, whose successor is unused, revokes that
   successor and returns a fresh pair. This lets a client retry a refresh whose answer it lost.
-- Any other reuse revokes the whole grant, emits `RefreshTokenReplayed` and answers `invalid_grant`. The
-  revocation commits although the answer is an error.
+- Other reuse of a token that has yet to expire revokes the whole grant, emits `RefreshTokenReplayed`
+  and answers `invalid_grant`. The revocation commits although the answer is an error.
+- A token expires at its expiry timestamp. An expired refresh token is rejected before replay
+  detection, even if it has a successor and would otherwise qualify for the retry window.
 - A code used twice revokes every token issued from it.
 
 `POST /oauth/revoke` with an access or a refresh token revokes the token's **whole grant**, so a client
-that disconnects leaves nothing usable behind. It answers `200 {}` whether or not the token was known.
+that disconnects leaves nothing usable behind. A supplied `client_id` must own the token for revocation
+to take effect. An unknown token or a token issued to a different client returns the same `200 {}` as
+a successful revocation. This endpoint uses its own per-address `tokens_per_minute` limit and responds
+with `429` and `Retry-After` when the limit is reached.
 
 ## Configuration
 
@@ -364,7 +376,7 @@ that disconnects leaves nothing usable behind. It answers `200 {}` whether or no
 | --- | --- | --- | --- |
 | `resource_path` | `MCP_OAUTH_RESOURCE_PATH` | `/mcp` | With `APP_URL`, the resource identifier |
 | `route_prefix` | `MCP_OAUTH_ROUTE_PREFIX` | `/oauth` | Where register, authorize, token and revoke live |
-| `scopes` | `MCP_OAUTH_SCOPES` | `mcp` | Space-separated; the first is the default. `offline_access` is always offered |
+| `scopes` | `MCP_OAUTH_SCOPES` | `mcp` | At least one space-separated RFC 6749 scope token. The first is the default. `offline_access` is always offered |
 | `dynamic_registration` | `MCP_OAUTH_DCR` | `true` | Whether DCR is on |
 | `client_metadata_documents` | `MCP_OAUTH_CIMD` | `true` | Whether CIMD is on |
 | `access_token_ttl_seconds` | `MCP_OAUTH_ACCESS_TTL` | `3600` | |
@@ -382,7 +394,7 @@ that disconnects leaves nothing usable behind. It answers `200 {}` whether or no
 | `schedule_prune` | `MCP_OAUTH_SCHEDULE_PRUNE` | `true` | `false` when another application prunes the shared tables |
 | `authorizations_per_hour` | `MCP_OAUTH_AUTHORIZATIONS_PER_HOUR` | `60` | Per address |
 | `registrations_per_hour` | `MCP_OAUTH_REGISTRATIONS_PER_HOUR` | `30` | Per address |
-| `tokens_per_minute` | `MCP_OAUTH_TOKENS_PER_MINUTE` | `60` | Per address, not per client: every user of one app shares its client ID |
+| `tokens_per_minute` | `MCP_OAUTH_TOKENS_PER_MINUTE` | `60` | Per address with independent limits for the token and revocation endpoints |
 | `approvals_per_hour` | `MCP_OAUTH_APPROVALS_PER_HOUR` | `10` | Per account |
 | `unauthorized_message` | `MCP_OAUTH_UNAUTHORIZED_MESSAGE` | a sentence | The 401 body's `error_description` |
 
@@ -440,11 +452,9 @@ version.
 
 The crate has no dependency on the framework's MCP feature and no MCP type in its public API. Its
 middleware sets its own `WWW-Authenticate`, so a server's default `Bearer realm="mcp"` challenge steps
-aside. `McpGrant` and `McpUser<U>` are ordinary extractors, so they work in first-party MCP tools and in
-`when` conditions. CI builds an example against the first-party MCP branch, pinned to a commit and
-resolved against the same framework version as the crate; that job doesn't block releases until a
-framework release includes MCP. Until it passes, compatibility with first-party MCP is reported as
-unverified.
+aside. `McpGrant` and `McpUser<U>` are ordinary route extractors. The first-party examples illustrate
+the intended use in tools and `when` conditions once Laravel ships MCP. Compatibility with the
+unreleased first-party server is still unverified.
 
 ## Out of scope
 

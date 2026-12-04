@@ -84,6 +84,12 @@ fn application() -> Application {
 }
 
 fn builder() -> ApplicationBuilder {
+    builder_with_provider(
+        McpOAuthServiceProvider::<Users>::new().can_use(|user| async move { Ok(user.0 != 3) }),
+    )
+}
+
+fn builder_with_provider(provider: McpOAuthServiceProvider<Users>) -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_env("DATABASE_URL", "sqlite::memory:")
@@ -93,9 +99,8 @@ fn builder() -> ApplicationBuilder {
         .with_services(|app| {
             app.instance(Users);
         })
-        .with_providers(|providers| {
-            providers
-                .add(McpOAuthServiceProvider::<Users>::new().can_use(|user| async move { Ok(user.0 != 3) }));
+        .with_providers(move |providers| {
+            providers.add(provider);
         })
         .with_routing(|routing, _| {
             routing.routes(|route| {
@@ -169,7 +174,7 @@ fn invalid_token(response: &TestResponse) {
     response.assert_header(
         "www-authenticate",
         &format!(
-            r#"Bearer resource_metadata="{METADATA}", scope="mcp", error="invalid_token", error_description="Connect your \"account\" at C:\\app.""#
+            r#"Bearer resource_metadata="{METADATA}", scope="mcp offline_access", error="invalid_token", error_description="Connect your \"account\" at C:\\app.""#
         ),
     )
     .assert_json_path("error_description", DESCRIPTION);
@@ -284,9 +289,35 @@ async fn the_missing_token_challenge_uses_config_and_omits_error_attributes(app:
     response
         .assert_header(
             "www-authenticate",
-            &format!(r#"Bearer resource_metadata="{METADATA}", scope="mcp""#),
+            &format!(r#"Bearer resource_metadata="{METADATA}", scope="mcp offline_access""#),
         )
         .assert_json_path("error_description", DESCRIPTION);
+}
+
+#[tokio::test]
+async fn challenges_use_the_configured_scopes_only_when_the_route_has_no_required_scopes() {
+    let app = builder()
+        .with_env("MCP_OAUTH_SCOPES", "mcp extra mcp offline_access")
+        .refresh_database()
+        .create();
+    for (route, scopes) in [
+        ("/identity", "mcp extra offline_access"),
+        ("/scoped", "mcp mcp:write offline_access"),
+    ] {
+        let header = format!(r#"Bearer resource_metadata="{METADATA}", scope="{scopes}""#);
+        rpc(&app, route, CALL)
+            .await
+            .assert_unauthorized()
+            .assert_header("www-authenticate", &header);
+        rpc(&app, route, CALL)
+            .token("forged")
+            .await
+            .assert_unauthorized()
+            .assert_header(
+                "www-authenticate",
+                &format!(r#"{header}, error="invalid_token", error_description="Connect your \"account\" at C:\\app.""#),
+            );
+    }
 }
 
 #[laravel::test(app = application)]
@@ -307,7 +338,22 @@ async fn malformed_forged_and_refresh_credentials_are_invalid_with_an_escaped_de
     }
 }
 
-#[laravel::test(app = application)]
+fn expiry_application() -> Application {
+    let expiry = "2026-12-04T13:00:00Z".parse::<Timestamp>().unwrap();
+    builder_with_provider(
+        McpOAuthServiceProvider::<Users>::new().can_use(move |_| async move {
+            assert!(
+                laravel::now().timestamp() < expiry,
+                "the eligibility hook ran for an expired token"
+            );
+            Ok(true)
+        }),
+    )
+    .refresh_database()
+    .create()
+}
+
+#[laravel::test(app = expiry_application)]
 async fn issued_tokens_reach_the_handler_until_the_exact_expiry(app: Application) {
     app.travel_to("2026-12-04T12:00:00Z".parse::<Timestamp>().unwrap());
     let tokens = token(1).await;
@@ -316,7 +362,9 @@ async fn issued_tokens_reach_the_handler_until_the_exact_expiry(app: Application
         .await
         .assert_ok()
         .assert_json_path("result", CALL);
-    app.travel(Duration::from_secs(3_600));
+    app.travel_to("2026-12-04T12:59:59Z".parse::<Timestamp>().unwrap());
+    rpc(&app, "/mcp", CALL).token(&tokens.access).await.assert_ok();
+    app.travel_to("2026-12-04T13:00:00Z".parse::<Timestamp>().unwrap());
     invalid_token(&rpc(&app, "/mcp", CALL).token(&tokens.access).await);
 }
 
@@ -375,6 +423,23 @@ async fn a_store_error_requests_retry_without_an_authentication_challenge(app: A
     error(&response, 503, "temporarily_unavailable");
     response
         .assert_header("retry-after", "5")
+        .assert_header_missing("www-authenticate");
+}
+
+#[laravel::test(app = application)]
+async fn the_request_guard_propagates_a_store_outage_as_service_unavailable(app: Application) {
+    let tokens = token(1).await;
+    db::query!("alter table mcp_tokens rename to unavailable_tokens")
+        .statement()
+        .await
+        .unwrap();
+    app.get("/via")
+        .header("accept", "application/json")
+        .token(&tokens.access)
+        .await
+        .assert_status(503)
+        .assert_header("retry-after", "5")
+        .assert_header("cache-control", "no-store")
         .assert_header_missing("www-authenticate");
 }
 

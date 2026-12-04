@@ -113,11 +113,16 @@ impl<U: Authenticatable> Middleware for McpAuthenticate<U> {
 
         let settings = config.section::<McpOAuthConfig>();
         let urls = Urls::new(&config.app.url, &settings.resource_path, &settings.route_prefix);
-        let invalid = || unauthorized(&urls, &self.scopes, settings, true);
+        let challenge_scopes = if self.scopes.is_empty() {
+            &settings.scopes
+        } else {
+            &self.scopes
+        };
+        let invalid = || unauthorized(&urls, challenge_scopes, settings, true);
         let Some(bearer) = access_bearer(&request) else {
             return unauthorized(
                 &urls,
-                &self.scopes,
+                challenge_scopes,
                 settings,
                 request.headers().contains_key(header::AUTHORIZATION),
             );
@@ -273,7 +278,10 @@ impl<U: Authenticatable> McpTokens<U> {
             find_user: |store, id| {
                 Box::pin(async move {
                     let provider = laravel::resolve::<P>().await?;
-                    store.find_user(&*provider, &id).await.map_err(framework_error)
+                    store
+                        .find_user(&*provider, &id)
+                        .await
+                        .map_err(store_unavailable_error)
                 })
             },
         }
@@ -294,7 +302,7 @@ impl<U: Authenticatable> RequestGuard for McpTokens<U> {
         let Some(accepted) = self.check_access(bearer).await? else {
             return Ok(None);
         };
-        let touched = accepted.record_use().await.map_err(framework_error)?;
+        let touched = accepted.record_use().await.map_err(store_unavailable_error)?;
         Ok(touched.then_some(accepted.user))
     }
 }
@@ -318,7 +326,11 @@ impl<U: Authenticatable> McpTokens<U> {
     async fn check_access(&self, bearer: &str) -> laravel::Result<Option<Accepted<U>>> {
         let store = laravel::resolve::<Store>().await?;
         let digest = Digest::from_hex(secret::digest(bearer)).map_err(framework_error)?;
-        let Some(token) = store.find_access(&digest).await.map_err(framework_error)? else {
+        let Some(token) = store
+            .find_access(&digest)
+            .await
+            .map_err(store_unavailable_error)?
+        else {
             return Ok(None);
         };
         if token.revoked_at.is_some() || token.access_expires_at <= laravel::now().timestamp() {
@@ -328,7 +340,7 @@ impl<U: Authenticatable> McpTokens<U> {
         let Some(grant) = store
             .find_active_grant(&token.grant_id)
             .await
-            .map_err(framework_error)?
+            .map_err(store_unavailable_error)?
         else {
             return Ok(None);
         };
@@ -342,7 +354,11 @@ impl<U: Authenticatable> McpTokens<U> {
         if !hooks.can_use(user.clone()).await? {
             return Ok(None);
         }
-        let Some(client) = store.client(&grant.client_id).await.map_err(framework_error)? else {
+        let Some(client) = store
+            .client(&grant.client_id)
+            .await
+            .map_err(store_unavailable_error)?
+        else {
             return Ok(None);
         };
         let grant = McpGrant {
@@ -453,6 +469,12 @@ fn store_unavailable() -> Response {
         "The OAuth token store is temporarily unavailable.",
     )
     .with_header(header::RETRY_AFTER, "5")
+}
+
+fn store_unavailable_error(error: crate::error::Error) -> laravel::Error {
+    laravel::Error::new(StatusCode::SERVICE_UNAVAILABLE, error)
+        .with_header(header::RETRY_AFTER, "5")
+        .with_header(header::CACHE_CONTROL, "no-store")
 }
 
 pub(crate) fn framework_error(error: crate::error::Error) -> laravel::Error {

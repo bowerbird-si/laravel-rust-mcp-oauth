@@ -6,7 +6,10 @@ use laravel::config::{
 };
 use url::Url;
 
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    protocol::scope,
+};
 
 /// OAuth routes, storage, and credential lifetimes.
 ///
@@ -79,7 +82,7 @@ pub struct McpOAuthConfig {
     /// Registrations per address each hour.
     #[env("MCP_OAUTH_REGISTRATIONS_PER_HOUR", default = 30)]
     pub registrations_per_hour: u32,
-    /// Token requests per address each minute.
+    /// Requests per address each minute for each of the token and revocation endpoints.
     #[env("MCP_OAUTH_TOKENS_PER_MINUTE", default = 60)]
     pub tokens_per_minute: u32,
     /// Approval decisions per account each hour.
@@ -115,8 +118,13 @@ env_lifetimes! {
 }
 
 fn scopes_from_env(env: &laravel::config::Env) -> Option<Vec<String>> {
-    env.get::<String>("MCP_OAUTH_SCOPES")
-        .map(|scopes| scopes.split_ascii_whitespace().map(str::to_owned).collect())
+    env.get::<String>("MCP_OAUTH_SCOPES").map(|scopes| {
+        scopes
+            .split(' ')
+            .filter(|scope| !scope.is_empty())
+            .map(str::to_owned)
+            .collect()
+    })
 }
 
 impl McpOAuthConfig {
@@ -172,6 +180,11 @@ impl McpOAuthConfig {
         if !safe_prefix(&self.token_prefix, b"_-") || !safe_prefix(&self.client_id_prefix, b"_-") {
             return Err(Error::Configuration(
                 "OAuth credential prefixes must contain only ASCII letters, digits, underscores, and hyphens",
+            ));
+        }
+        if self.scopes.is_empty() || self.scopes.iter().any(|value| !scope::valid_token(value)) {
+            return Err(Error::Configuration(
+                "MCP_OAUTH_SCOPES must contain at least one valid OAuth scope token",
             ));
         }
         self.validate_storage()?;

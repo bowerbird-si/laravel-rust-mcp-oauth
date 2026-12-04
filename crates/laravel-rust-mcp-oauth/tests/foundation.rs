@@ -215,7 +215,7 @@ fn config_reads_defaults_and_overrides_and_rejects_invalid_values() {
     assert!(!settings.unauthorized_message.is_empty());
 
     env.set(vec![
-        ("MCP_OAUTH_SCOPES".into(), "mcp  read\twrite".into()),
+        ("MCP_OAUTH_SCOPES".into(), "mcp  read write".into()),
         ("MCP_OAUTH_RETENTION_DAYS".into(), "50".into()),
         ("APP_URL".into(), "https://app.example".into()),
     ]);
@@ -233,6 +233,49 @@ fn config_reads_defaults_and_overrides_and_rejects_invalid_values() {
     settings.access_token_ttl_seconds = 3600;
     settings.table_prefix = "unsafe;".into();
     assert!(settings.validate(&app).is_err());
+}
+
+#[tokio::test]
+async fn boot_requires_at_least_one_rfc_scope_token_and_adds_offline_access_implicitly() {
+    for invalid in [
+        " ",
+        "mcp\twrite",
+        "mcp\nwrite",
+        "mcp\"write",
+        "mcp\\write",
+        "mcp\u{7f}",
+        "é",
+    ] {
+        let app = builder().with_env("MCP_OAUTH_SCOPES", invalid).create();
+        assert!(
+            app.boot()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("MCP_OAUTH_SCOPES"),
+            "{invalid:?}"
+        );
+    }
+    for scopes in [vec![], vec!["mcp write".to_owned()]] {
+        let app = builder()
+            .with_config(move |config, _| config.section_mut::<McpOAuthConfig>().scopes = scopes)
+            .create();
+        assert!(
+            app.boot()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("MCP_OAUTH_SCOPES")
+        );
+    }
+    for configured in ["", "mcp mcp:write"] {
+        builder()
+            .with_env("MCP_OAUTH_SCOPES", configured)
+            .create()
+            .boot()
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -699,6 +742,9 @@ async fn a_bad_exchange_spends_the_code_and_replay_of_a_used_successor_revokes_t
             .is_some()
     );
     let successor = store.find_access(&digest(30)).await.unwrap().unwrap();
+    assert!(successor.revoked_at.is_none());
+    let latest = store.find_refresh(&digest(11)).await.unwrap().unwrap();
+    assert_eq!(latest.replaced_by_id, Some(successor.id));
     assert!(store.touch_access(&successor, now()).await.unwrap());
     assert!(store.touch_access(&successor, seconds(now(), 60)).await.unwrap());
     assert_eq!(
@@ -738,6 +784,52 @@ async fn a_bad_exchange_spends_the_code_and_replay_of_a_used_successor_revokes_t
     );
     assert_eq!(events.dispatched::<RefreshTokenReplayed>().len(), 1);
     assert_eq!(events.dispatched::<GrantRevoked>().len(), 1);
+}
+
+#[laravel::test(app = application)]
+async fn a_replaced_refresh_token_past_expiry_is_rejected_without_revoking_the_grant() {
+    let store = laravel::resolve::<Store>().await.unwrap();
+    let events = event::fake();
+    let grant = race_grant(&store).await;
+    store
+        .insert_pair(&grant, None, &pair(10, now()), now())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let expiry = seconds(now(), 86_400);
+    let before_expiry = seconds(expiry, -1);
+    let observed = store.find_refresh(&digest(11)).await.unwrap().unwrap();
+    assert!(matches!(
+        store
+            .rotate_refresh(&observed, before_expiry, 120, |_, _| Some(pair(
+                20,
+                before_expiry
+            )))
+            .await
+            .unwrap(),
+        RefreshExchange::Issued(_)
+    ));
+
+    let replaced = store.find_refresh(&digest(11)).await.unwrap().unwrap();
+    assert_eq!(
+        store
+            .rotate_refresh(&replaced, seconds(expiry, 1), 120, |_, _| unreachable!())
+            .await
+            .unwrap(),
+        RefreshExchange::Rejected,
+    );
+    assert!(store.find_active_grant(&grant).await.unwrap().is_some());
+    assert!(
+        store
+            .find_access(&digest(20))
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_none()
+    );
+    events.assert_dispatched_times::<RefreshTokenReplayed>(0);
 }
 
 async fn pruning_uses_each_record_types_own_cutoff() {

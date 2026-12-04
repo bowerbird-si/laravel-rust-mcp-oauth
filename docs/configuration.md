@@ -8,7 +8,7 @@ The settings are the `McpOAuthConfig` config section. Set them in `.env`, or cha
 | --- | --- | --- | --- |
 | `resource_path` | `MCP_OAUTH_RESOURCE_PATH` | `/mcp` | The path of your MCP route. With `APP_URL` it is the resource tokens are issued for |
 | `route_prefix` | `MCP_OAUTH_ROUTE_PREFIX` | `/oauth` | Where `register`, `authorize`, `token` and `revoke` live |
-| `scopes` | `MCP_OAUTH_SCOPES` | `mcp` | The scopes clients may ask for, separated by spaces; the first is the default. `offline_access` is always offered |
+| `scopes` | `MCP_OAUTH_SCOPES` | `mcp` | At least one space-separated RFC 6749 scope token. The first is the default. An empty environment value uses the framework default. `offline_access` is always offered |
 | `dynamic_registration` | `MCP_OAUTH_DCR` | `true` | Dynamic client registration |
 | `client_metadata_documents` | `MCP_OAUTH_CIMD` | `true` | Client ID Metadata Documents |
 | `access_token_ttl_seconds` | `MCP_OAUTH_ACCESS_TTL` | `3600` | How long an access token works |
@@ -26,7 +26,7 @@ The settings are the `McpOAuthConfig` config section. Set them in `.env`, or cha
 | `schedule_prune` | `MCP_OAUTH_SCHEDULE_PRUNE` | `true` | Whether `mcp-oauth:prune` runs daily |
 | `authorizations_per_hour` | `MCP_OAUTH_AUTHORIZATIONS_PER_HOUR` | `60` | Per address, checked before any metadata document is fetched |
 | `registrations_per_hour` | `MCP_OAUTH_REGISTRATIONS_PER_HOUR` | `30` | Per address |
-| `tokens_per_minute` | `MCP_OAUTH_TOKENS_PER_MINUTE` | `60` | Per address. Not per client: every user of one assistant shares its client ID |
+| `tokens_per_minute` | `MCP_OAUTH_TOKENS_PER_MINUTE` | `60` | Per address with independent limits for the token and revocation endpoints |
 | `approvals_per_hour` | `MCP_OAUTH_APPROVALS_PER_HOUR` | `10` | Per account |
 | `unauthorized_message` | `MCP_OAUTH_UNAUTHORIZED_MESSAGE` | "Connect your account to use this server." | The description in the 401 |
 

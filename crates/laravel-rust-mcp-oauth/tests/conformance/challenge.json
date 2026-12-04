@@ -24,7 +24,7 @@
             "equals": "no-store"
           },
           "www-authenticate": {
-            "equals": "Bearer resource_metadata=\"${origin}/.well-known/oauth-protected-resource/mcp\", scope=\"mcp\""
+            "equals": "Bearer resource_metadata=\"${origin}/.well-known/oauth-protected-resource/mcp\", scope=\"mcp offline_access\""
           }
         }
       }
@@ -45,7 +45,7 @@
             "equals": "no-store"
           },
           "www-authenticate": {
-            "equals": "Bearer resource_metadata=\"${origin}/.well-known/oauth-protected-resource/mcp\", scope=\"mcp\""
+            "equals": "Bearer resource_metadata=\"${origin}/.well-known/oauth-protected-resource/mcp\", scope=\"mcp offline_access\""
           }
         }
       }
@@ -63,7 +63,7 @@
             "equals": "no-store"
           },
           "www-authenticate": {
-            "equals": "Bearer resource_metadata=\"${origin}/.well-known/oauth-protected-resource/mcp\", scope=\"mcp\""
+            "equals": "Bearer resource_metadata=\"${origin}/.well-known/oauth-protected-resource/mcp\", scope=\"mcp offline_access\""
           }
         }
       }

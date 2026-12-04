@@ -13,6 +13,5 @@ pub mod names;
 pub mod pkce;
 pub mod redirect_uri;
 pub mod resource;
-pub mod rotation;
 pub mod scope;
 pub mod secret;

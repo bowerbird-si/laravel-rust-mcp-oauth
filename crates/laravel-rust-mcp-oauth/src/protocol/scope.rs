@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use thiserror::Error;
 
-const OFFLINE_ACCESS: &str = "offline_access";
+pub(crate) const OFFLINE_ACCESS: &str = "offline_access";
 
 /// Why a scope request cannot be used.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -30,11 +30,7 @@ pub fn parse(scopes: &str) -> Result<Vec<String>, ScopeError> {
     let mut seen = HashSet::new();
     let mut parsed = Vec::new();
     for scope in scopes.split(' ') {
-        if scope.is_empty()
-            || !scope
-                .bytes()
-                .all(|byte| matches!(byte, 0x21 | 0x23..=0x5B | 0x5D..=0x7E))
-        {
+        if !valid_token(scope) {
             return Err(ScopeError::InvalidSyntax);
         }
 
@@ -46,10 +42,18 @@ pub fn parse(scopes: &str) -> Result<Vec<String>, ScopeError> {
     Ok(parsed)
 }
 
-/// Select known scopes in request order, with the first configured scope as the fallback.
+pub(crate) fn valid_token(scope: &str) -> bool {
+    !scope.is_empty()
+        && scope
+            .bytes()
+            .all(|byte| matches!(byte, 0x21 | 0x23..=0x5B | 0x5D..=0x7E))
+}
+
+/// Select known scopes in request order, with the first configured scope as the default.
 ///
-/// `offline_access` is always known. Omitted, malformed, or entirely unknown
-/// input falls back to the default. Call [`parse`] first to reject malformed input.
+/// An omitted or empty request selects the default and `offline_access`.
+/// A list containing no known scopes selects the first configured scope other than `offline_access`.
+/// Call [`parse`] on nonempty input first to reject malformed lists.
 ///
 /// ```
 /// use laravel_rust_mcp_oauth::protocol::scope::granted;
@@ -59,12 +63,25 @@ pub fn parse(scopes: &str) -> Result<Vec<String>, ScopeError> {
 /// );
 /// ```
 pub fn granted(requested: Option<&str>, configured: &[String]) -> Vec<String> {
-    let mut scopes = requested
-        .and_then(|scopes| parse(scopes).ok())
-        .unwrap_or_default();
+    let Some(requested) = requested.filter(|scopes| !scopes.is_empty()) else {
+        return configured
+            .first()
+            .filter(|scope| scope.as_str() != OFFLINE_ACCESS)
+            .cloned()
+            .into_iter()
+            .chain(std::iter::once(OFFLINE_ACCESS.to_owned()))
+            .collect();
+    };
+
+    let mut scopes = parse(requested).unwrap_or_default();
     scopes.retain(|scope| scope == OFFLINE_ACCESS || configured.contains(scope));
     if scopes.is_empty() {
-        scopes.extend(configured.first().cloned());
+        scopes.extend(
+            configured
+                .iter()
+                .find(|scope| scope.as_str() != OFFLINE_ACCESS)
+                .cloned(),
+        );
     }
 
     scopes
@@ -144,10 +161,22 @@ mod tests {
     #[test]
     fn falls_back_to_the_default_scope_when_no_known_scope_is_requested() {
         let configured = ["read".into(), "write".into()];
-        for request in [None, Some("unknown"), Some("Read"), Some("write bad\tlist")] {
+        for request in [Some("unknown"), Some("Read"), Some("write bad\tlist")] {
             assert_eq!(granted(request, &configured), ["read"]);
         }
-        assert!(granted(None, &[]).is_empty());
+    }
+
+    #[test]
+    fn omitted_and_empty_requests_grant_offline_access_with_the_default() {
+        let configured = ["read".into(), "write".into()];
+        for request in [None, Some("")] {
+            assert_eq!(granted(request, &configured), ["read", OFFLINE_ACCESS]);
+            assert_eq!(granted(request, &[OFFLINE_ACCESS.into()]), [OFFLINE_ACCESS]);
+        }
+        assert_eq!(
+            granted(Some("unknown"), &[OFFLINE_ACCESS.into(), "read".into()]),
+            ["read"]
+        );
     }
 
     #[test]

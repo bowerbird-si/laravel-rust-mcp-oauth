@@ -49,7 +49,7 @@ fn is_format(ch: char) -> bool {
     )
 }
 
-/// Normalize compatibility forms, lowercase and fold common Cyrillic and Greek look-alikes.
+/// Normalize compatibility forms, lowercase and fold common Latin, Cyrillic and Greek look-alikes.
 ///
 /// This is a warning heuristic for brand names, suitable for neither authentication nor identifiers.
 ///
@@ -75,12 +75,12 @@ pub fn fold(name: &str) -> String {
             'ԁ' => 'd',
             'е' | 'ε' => 'e',
             'һ' | 'н' | 'η' => 'h',
-            'і' | 'ι' => 'i',
+            'i' | 'l' | '1' | 'і' | 'ι' => 'l',
             'ј' => 'j',
             'к' | 'κ' => 'k',
             'м' | 'μ' => 'm',
             'ν' => 'v',
-            'о' | 'ο' => 'o',
+            '0' | 'о' | 'ο' => 'o',
             'р' | 'ρ' => 'p',
             'ѕ' => 's',
             'т' | 'τ' => 't',
@@ -147,6 +147,22 @@ mod tests {
                 Some(expected),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn folds_latin_lookalikes_and_digits_without_matching_unrelated_names() {
+        let protected = &["Claude", "OpenAI"];
+        for (name, canonical) in [
+            ("CIaude", "Claude"),
+            ("C1aude", "Claude"),
+            ("0penAI", "OpenAI"),
+            ("openai", "OpenAI"),
+        ] {
+            assert_eq!(lookalike_of(name, protected).as_deref(), Some(canonical));
+        }
+        for name in ["C1oud", "C1aud", "0penAPI", "Open Tools 10"] {
+            assert_eq!(lookalike_of(name, protected), None, "{name}");
         }
     }
 

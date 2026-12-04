@@ -39,7 +39,7 @@ The provider adds the discovery documents, the OAuth endpoints under `/oauth`, t
 
 ## Protect the MCP route
 
-Put `McpAuthenticate` on your MCP route. With Laravel's first-party MCP server:
+Put `McpAuthenticate` on any route handler or on a route serving `rmcp`. The middleware is designed for [Laravel's first-party MCP server](https://github.com/laravel/rust-framework/pull/321), which is unreleased, and compatibility is still unverified. The following example shows the intended usage once the server ships.
 
 ```rust
 use laravel_rust_mcp_oauth::McpAuthenticate;
@@ -61,7 +61,7 @@ A request without a token now gets this answer, which is how assistants find you
 
 ```http
 HTTP/1.1 401 Unauthorized
-WWW-Authenticate: Bearer resource_metadata="https://app.example/.well-known/oauth-protected-resource/mcp", scope="mcp"
+WWW-Authenticate: Bearer resource_metadata="https://app.example/.well-known/oauth-protected-resource/mcp", scope="mcp offline_access"
 Cache-Control: no-store
 ```
 

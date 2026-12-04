@@ -120,7 +120,6 @@ pub fn built_in() -> Vec<KnownClient> {
         KnownClient::cimd("https://cursor.com/oauth/mcp-client.json", "Cursor")
             .redirect("https://www.cursor.com/agents/mcp/oauth/callback")
             .redirect("https://www.cursor.com/bot/mcp/oauth/callback")
-            .redirect("https://grok.com/connectors-oauth-exchange-code/")
             .redirect("http://localhost:8787/callback")
             .redirect("http://127.0.0.1:8787/callback"),
         KnownClient::redirect_based("Cursor", "cursor")
@@ -440,8 +439,13 @@ mod tests {
                 .clone()
                 .find(|client| client.client_id.as_deref() == Some(id));
             let client = client.unwrap_or_else(|| panic!("no known client for {id}"));
-            let document = parse_document(id, body).unwrap();
+            let mut document = parse_document(id, body).unwrap();
             assert_eq!(document.client_name.as_deref(), Some(client.name.as_str()));
+            if client.family == "cursor" {
+                document
+                    .redirect_uris
+                    .retain(|uri| uri != "https://grok.com/connectors-oauth-exchange-code/");
+            }
             assert_eq!(document.redirect_uris, client.redirect_uris);
         }
         assert!(clients.all(|client| {

@@ -1,5 +1,7 @@
 //! OAuth bearer challenges and error responses for an MCP route.
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 use thiserror::Error;
 
@@ -32,12 +34,12 @@ pub fn quote(value: &str) -> Result<String, ChallengeError> {
     Ok(quoted)
 }
 
-/// Build the 401 bearer challenge. Pass `None` when no token was sent.
+/// Build the 401 bearer challenge, appending offline access to the supplied scopes. Pass `None` when no token was sent.
 ///
 /// ```
 /// use laravel_rust_mcp_oauth::protocol::challenge::unauthorized;
 /// let header = unauthorized("https://app.example/metadata", &["mcp".into()], None).unwrap();
-/// assert_eq!(header, r#"Bearer resource_metadata="https://app.example/metadata", scope="mcp""#);
+/// assert_eq!(header, r#"Bearer resource_metadata="https://app.example/metadata", scope="mcp offline_access""#);
 /// ```
 pub fn unauthorized(
     metadata_url: &str,
@@ -45,7 +47,14 @@ pub fn unauthorized(
     error: Option<(&str, &str)>,
 ) -> Result<String, ChallengeError> {
     let metadata = quote(metadata_url)?;
-    let scopes = quote(&scope::join(scopes))?;
+    let mut seen = HashSet::new();
+    let mut scopes: Vec<_> = scopes
+        .iter()
+        .map(String::as_str)
+        .filter(|&value| value != scope::OFFLINE_ACCESS && seen.insert(value))
+        .collect();
+    scopes.push(scope::OFFLINE_ACCESS);
+    let scopes = quote(&scopes.join(" "))?;
     let header = format!("Bearer resource_metadata={metadata}, scope={scopes}");
     if let Some((error, description)) = error {
         let error = quote(error)?;
@@ -103,7 +112,7 @@ mod tests {
         assert_eq!(
             unauthorized(METADATA, &["mcp".into()], Some(error)).unwrap(),
             format!(
-                r#"Bearer resource_metadata="{METADATA}", scope="mcp", error="invalid_token", error_description="The \"access token\" expired at C:\\clock.""#
+                r#"Bearer resource_metadata="{METADATA}", scope="mcp offline_access", error="invalid_token", error_description="The \"access token\" expired at C:\\clock.""#
             ),
         );
     }

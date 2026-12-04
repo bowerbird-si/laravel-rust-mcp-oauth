@@ -302,13 +302,18 @@ fn new_pair(config: &McpOAuthConfig, scopes: &[String], now: Timestamp) -> HttpR
     ))
 }
 
-pub(super) async fn revoke(store: Inject<Store>, raw: RawRequest) -> Response {
-    revoke_grant(&store, Request::from_http(raw))
+pub(super) async fn revoke(
+    config: Section<McpOAuthConfig>,
+    store: Inject<Store>,
+    raw: RawRequest,
+) -> Response {
+    revoke_grant(&config, &store, Request::from_http(raw))
         .await
         .unwrap_or_else(Failure::json)
 }
 
-async fn revoke_grant(store: &Store, request: Request) -> HttpResult<Response> {
+async fn revoke_grant(config: &McpOAuthConfig, store: &Store, request: Request) -> HttpResult<Response> {
+    limit("revoke", request.ip(), config.tokens_per_minute, false).await?;
     let input = form(request).await?;
     let token = argument(&input, "token").ok_or_else(|| Failure::request("token is required."))?;
     if !secret::fits(token) {

@@ -11,8 +11,9 @@ migrations, config sections, commands, events and test helpers.
 ## Decision
 
 Ship one crate. The protocol rules (PKCE, redirect URIs, CIMD and DCR validation, scopes, resource,
-rotation, metadata, the challenge header) live in a `protocol` module with no `laravel` imports, unit- and
-property-tested on their own.
+metadata and the challenge header) live in a `protocol` module with no `laravel` imports, unit- and
+property-tested on their own. Refresh rotation lives in the store and is tested through its database
+transactions.
 
 ## Consequences
 

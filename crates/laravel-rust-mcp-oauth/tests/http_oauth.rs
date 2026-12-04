@@ -157,7 +157,6 @@ fn requested(client: &str, redirect: &str, overrides: &[(&str, &str)]) -> String
         ("code_challenge", CHALLENGE),
         ("code_challenge_method", "S256"),
         ("state", STATE),
-        ("scope", "unknown mcp offline_access"),
         ("resource", RESOURCE),
     ]);
     params.extend(overrides.iter().copied());
@@ -598,6 +597,73 @@ async fn code_reuse_revokes_descendants_and_wrong_verifier_spends_a_code(app: Ap
 }
 
 #[laravel::test(app = application)]
+async fn a_different_registered_redirect_uri_spends_the_code(app: Application) {
+    let alternate = "https://client.example/other-callback";
+    let client = register(&app, "Example", &[CALLBACK, alternate]).await;
+    let code = code(&app, &client, CALLBACK, &[]).await;
+
+    oauth_error(
+        &exchange(&app, &client, &code, &[("redirect_uri", alternate)]).await,
+        400,
+        "invalid_grant",
+    );
+    oauth_error(&exchange(&app, &client, &code, &[]).await, 400, "invalid_grant");
+}
+
+#[laravel::test(app = application)]
+async fn revocation_by_another_client_ignores_both_token_types(app: Application) {
+    let owner = register(&app, "Example", &[CALLBACK]).await;
+    let other = register(&app, "Other", &[CALLBACK]).await;
+    let code = code(&app, &owner, CALLBACK, &[]).await;
+    let pair = exchange(&app, &owner, &code, &[]).await.assert_ok().json();
+    let access = string(&pair, "access_token");
+    let refresh_token = string(&pair, "refresh_token");
+
+    for token in [access, refresh_token] {
+        let response = app
+            .post("/oauth/revoke")
+            .form([("token", token), ("client_id", &other)])
+            .await;
+        assert_eq!(response.assert_ok().json(), json!({}));
+    }
+    let store = laravel::resolve::<Store>().await.unwrap();
+    let digest = Digest::from_hex(secret::digest(access)).unwrap();
+    assert!(
+        store
+            .find_access(&digest)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_none()
+    );
+    refresh(&app, &owner, refresh_token, &[]).await.assert_ok();
+}
+
+#[laravel::test(app = application)]
+async fn a_refresh_token_stops_working_at_its_exact_expiry(app: Application) {
+    let start = "2026-12-04T12:00:00Z".parse::<Timestamp>().unwrap();
+    app.travel_to(start);
+    let mut refresh_tokens = Vec::new();
+    for _ in 0..2 {
+        let code = code(&app, CIMD, CALLBACK, &[]).await;
+        let pair = exchange(&app, CIMD, &code, &[]).await.assert_ok().json();
+        refresh_tokens.push(string(&pair, "refresh_token").to_owned());
+    }
+    let expiry = start
+        .checked_add(jiff::SignedDuration::from_secs(180 * 86_400))
+        .unwrap();
+    app.travel_to(expiry.checked_sub(jiff::SignedDuration::from_secs(1)).unwrap());
+    refresh(&app, CIMD, &refresh_tokens[0], &[]).await.assert_ok();
+    app.travel_to(expiry);
+    oauth_error(
+        &refresh(&app, CIMD, &refresh_tokens[1], &[]).await,
+        400,
+        "invalid_grant",
+    );
+}
+
+#[laravel::test(app = application)]
 async fn trusted_errors_preserve_state_query_and_issuer_and_validate_the_resource(app: Application) {
     let response = app
         .get(requested(
@@ -731,6 +797,33 @@ async fn approval_uses_the_selected_callback_and_applies_csrf_and_security_heade
 }
 
 #[laravel::test(app = application)]
+async fn a_dcr_registration_using_the_grok_callback_cannot_verify_as_cursor(app: Application) {
+    let callback = "https://grok.com/connectors-oauth-exchange-code/";
+    let client = register(&app, "Cursor", &[callback]).await;
+    let path = pending(&app, &client, callback, &[]).await;
+    app.get(path)
+        .await
+        .assert_ok()
+        .assert_see("grok.com")
+        .assert_see("Cancel this request.")
+        .assert_dont_see("Cursor wants to use");
+
+    let cursor = "https://cursor.com/oauth/mcp-client.json";
+    let registry = laravel::resolve::<ClientRegistry>().await.unwrap();
+    registry.fake_metadata(
+        cursor,
+        Ok(include_bytes!("fixtures/clients/cursor.json").to_vec()),
+    );
+    let path = pending(&app, cursor, callback, &[]).await;
+    app.get(path)
+        .await
+        .assert_ok()
+        .assert_see("Cursor wants to use")
+        .assert_see("Its details come from cursor.com")
+        .assert_dont_see("Cancel this request.");
+}
+
+#[laravel::test(app = application)]
 async fn known_native_callbacks_show_a_local_program_claim(app: Application) {
     let codex = "https://chatgpt.com/oauth/codex/client.json";
     let cursor = "cursor://anysphere.cursor-mcp/oauth/callback";
@@ -830,6 +923,32 @@ async fn rate_limits_run_before_fetch_and_allow_separate_accounts() {
         429,
         "temporarily_unavailable",
     );
+}
+
+#[tokio::test]
+async fn revocation_has_its_own_per_address_minute_limit() {
+    let app = builder().with_env("MCP_OAUTH_TOKENS_PER_MINUTE", "1").create();
+    let first = [198, 51, 100, 1];
+    let other = [198, 51, 100, 2];
+    let revocation = |address: [u8; 4]| {
+        app.post("/oauth/revoke")
+            .with_ip(std::net::Ipv4Addr::from(address))
+            .form([("token", "unknown")])
+    };
+
+    let response = app
+        .post("/oauth/token")
+        .with_ip(std::net::Ipv4Addr::from(first))
+        .form([("grant_type", "refresh_token")])
+        .await;
+    oauth_error(&response, 401, "invalid_client");
+    revocation(first).await.assert_ok();
+    oauth_error(
+        revocation(first).await.assert_header_present("retry-after"),
+        429,
+        "temporarily_unavailable",
+    );
+    revocation(other).await.assert_ok();
 }
 
 #[laravel::test(app = application)]
@@ -957,7 +1076,25 @@ async fn concurrent_approvals_only_issue_one_code_and_call_the_hook_once(app: Ap
 }
 
 #[laravel::test(app = application)]
-async fn omitted_or_unknown_scopes_default_and_expired_codes_are_spent(app: Application) {
+async fn omitted_and_empty_authorize_scopes_issue_refresh_tokens_but_explicit_mcp_does_not(app: Application) {
+    for (request, expected_scope, has_refresh) in [
+        (&[][..], "mcp offline_access", true),
+        (&[("scope", "")][..], "mcp offline_access", true),
+        (&[("scope", "mcp")][..], "mcp", false),
+    ] {
+        let code = code(&app, CIMD, CALLBACK, request).await;
+        let issued = exchange(&app, CIMD, &code, &[]).await.assert_ok().json();
+        assert_eq!(issued["scope"], expected_scope);
+        if has_refresh {
+            assert!(issued["refresh_token"].is_string());
+        } else {
+            assert!(issued.get("refresh_token").is_none());
+        }
+    }
+}
+
+#[laravel::test(app = application)]
+async fn unknown_scopes_default_and_expired_codes_are_spent(app: Application) {
     let start = "2026-12-04T12:00:00Z".parse::<Timestamp>().unwrap();
     app.travel_to(start);
     let short = code(&app, CIMD, CALLBACK, &[("scope", "unrecognised")]).await;

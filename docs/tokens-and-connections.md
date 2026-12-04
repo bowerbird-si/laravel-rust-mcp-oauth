@@ -13,18 +13,25 @@ creates a separate grant, so old tokens keep their scopes.
 
 Tokens look like `mcp_at_…` (access), `mcp_rt_…` (refresh) and `mcp_ac_…` (codes), so secret scanners can spot them. Change the prefix with `MCP_OAUTH_TOKEN_PREFIX`. The database stores only their SHA-256 digests.
 
+When an authorization request omits `scope` or sends an empty value, the approval includes the default
+scope and `offline_access`. A nonempty scope list grants offline access only when it explicitly includes
+`offline_access`. The token response includes a refresh token only when the approval grants that scope.
+
 ## Refresh rotation
 
 Every successful refresh returns a new pair and retires the old refresh token. Omit the `scope` parameter or send the full approved set in any order. Wider and narrower sets return `invalid_scope`. For a narrower set, the response explains that the server issues the grant's full scopes.
 
 If an old refresh token comes back:
 
-- **within 2 minutes** (`MCP_OAUTH_REFRESH_GRACE`), while its replacement is still unused, the crate assumes the client lost the answer and retries. It revokes the unused replacement and returns a fresh pair;
-- **otherwise** someone may have stolen it, so the whole grant is revoked and `RefreshTokenReplayed` fires. The person connects again.
+- **before it expires and within 2 minutes of rotation** (`MCP_OAUTH_REFRESH_GRACE`), while its replacement is still unused, the crate assumes the client lost the answer and retries. It revokes the unused replacement and returns a fresh pair;
+- **before it expires, in other cases** someone may have stolen it, so the whole grant is revoked and `RefreshTokenReplayed` fires. The person connects again.
+- **at or after expiry** the request returns `invalid_grant` without revoking the current grant.
 
 ## Revocation
 
 `POST /oauth/revoke` with any of a grant's tokens revokes the whole grant, so an assistant that disconnects leaves nothing usable behind.
+If the request supplies a `client_id` that does not own the token, it returns `200 {}` and the grant
+stays active. The endpoint applies its own per-address `MCP_OAUTH_TOKENS_PER_MINUTE` limit.
 
 ## A connected-apps page
 
