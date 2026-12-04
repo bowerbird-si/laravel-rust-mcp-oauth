@@ -6,12 +6,11 @@ use laravel::auth::{Authenticatable, RequestGuard, UserProvider};
 use laravel::axum::{extract::FromRequestParts, http::request::Parts};
 use laravel::container::Inject;
 use laravel::http::{Json, Method, Middleware, Next, Request, Response, StatusCode, header};
-use serde::Deserialize;
 use url::Url;
 
 use crate::config::McpOAuthConfig;
 use crate::hooks::Hooks;
-use crate::protocol::{challenge, metadata::Urls, secret};
+use crate::protocol::{challenge, guest, metadata::Urls, secret};
 use crate::store::{Digest, Store, Token};
 
 /// Protect an MCP route with OAuth bearer tokens.
@@ -74,31 +73,15 @@ impl<U> McpAuthenticate<U> {
     }
 
     fn is_guest_message(&self, request: &Request) -> bool {
-        #[derive(Deserialize)]
-        struct Message<'a> {
-            #[serde(borrow)]
-            jsonrpc: std::borrow::Cow<'a, str>,
-            #[serde(borrow)]
-            method: std::borrow::Cow<'a, str>,
-        }
-
-        if self.guest_methods.is_empty() || request.method() != Method::POST || !posts_json(request) {
-            return false;
-        }
         let Some(body) = request.content() else {
             return false;
         };
-        // Require an object. Serde also accepts positional arrays for structs.
-        if body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
-            return false;
-        }
-        serde_json::from_slice::<Message<'_>>(body).is_ok_and(|message| {
-            message.jsonrpc == "2.0"
-                && self
-                    .guest_methods
-                    .iter()
-                    .any(|method| method.as_str() == message.method)
-        })
+        guest::is_guest_message(
+            request.method().as_str(),
+            single_content_type(request),
+            body,
+            &self.guest_methods,
+        )
     }
 }
 
@@ -385,16 +368,10 @@ async fn check_access<U: Authenticatable>(bearer: &str) -> laravel::Result<Optio
         .await
 }
 
-fn posts_json(request: &Request) -> bool {
+fn single_content_type(request: &Request) -> Option<&str> {
     let mut types = request.headers().get_all(header::CONTENT_TYPE).iter();
-    let Some(value) = types.next().and_then(|value| value.to_str().ok()) else {
-        return false;
-    };
-    types.next().is_none()
-        && value
-            .split(';')
-            .next()
-            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
+    let value = types.next()?.to_str().ok()?;
+    types.next().is_none().then_some(value)
 }
 
 fn preflight(origin: Option<&laravel::http::HeaderValue>) -> Response {

@@ -1,0 +1,79 @@
+[package]
+name = "laravel-rust-mcp-oauth-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+laravel-rust-mcp-oauth = { path = "../crates/laravel-rust-mcp-oauth", features = ["postgres"] }
+base64 = "0.23.1"
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+url = "2.5.9"
+
+[[bin]]
+name = "redirect_uri"
+path = "fuzz_targets/redirect_uri.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cimd_document"
+path = "fuzz_targets/cimd_document.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dcr_registration"
+path = "fuzz_targets/dcr_registration.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "scope"
+path = "fuzz_targets/scope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "names"
+path = "fuzz_targets/names.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pkce_and_secret"
+path = "fuzz_targets/pkce_and_secret.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "challenge_quote"
+path = "fuzz_targets/challenge_quote.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "guest_message"
+path = "fuzz_targets/guest_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fetch_url"
+path = "fuzz_targets/fetch_url.rs"
+test = false
+doc = false
+bench = false

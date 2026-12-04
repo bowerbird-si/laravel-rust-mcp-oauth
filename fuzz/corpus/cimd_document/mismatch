@@ -1,0 +1,2 @@
+
+{"client_id": "https://other.example/m.json", "redirect_uris": ["https://client.example/callback"]}

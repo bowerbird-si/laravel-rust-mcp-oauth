@@ -1,0 +1,1 @@
+{"redirect_uris": ["https://client.example/cb"], "grant_types": ["implicit"]}

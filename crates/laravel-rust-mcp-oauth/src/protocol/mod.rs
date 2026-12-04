@@ -6,6 +6,7 @@
 pub mod challenge;
 pub mod cimd;
 pub mod dcr;
+pub mod guest;
 pub mod known_clients;
 pub mod metadata;
 pub mod names;

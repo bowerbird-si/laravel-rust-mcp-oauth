@@ -1,0 +1,4 @@
+POST
+application/json; charset=utf-8
+server/discover,tools/list
+{"jsonrpc":"2.0","method":"server/discover","id":1}

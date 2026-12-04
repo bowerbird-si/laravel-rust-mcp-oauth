@@ -1,0 +1,2 @@
+
+{"client_id": "https://client.example/metadata.json", "client_name": "  Ex\u200dam\u202eple\u0000 \n App ", "redirect_uris": ["http://127.0.0.1/cb"]}

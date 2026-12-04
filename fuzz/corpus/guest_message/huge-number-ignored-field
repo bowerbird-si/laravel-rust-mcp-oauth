@@ -1,0 +1,4 @@
+POST
+application/json
+b
+{"jsonrpc":"2.0","method":"b","x":1e999}

@@ -1,0 +1,4 @@
+POST
+application/json
+a,b,c
+{"jsonrpc":"2.0","method":"b","params":{"x":[1,2]}}

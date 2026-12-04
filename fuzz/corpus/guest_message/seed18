@@ -1,0 +1,4 @@
+POST
+application/json
+server/discover
+{"jsonrpc":"2.0"}

@@ -1,0 +1,4 @@
+https://app.example/.well-known/oauth-protected-resource
+invalid_token
+The access token expired.
+mcp

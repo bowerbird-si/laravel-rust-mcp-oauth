@@ -1,0 +1,1 @@
+{"client_name": "Example", "redirect_uris": ["https://client.example/cb", "cursor://client/cb"], "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"], "client_uri": "https://client.example", "logo_uri": "https://client.example/logo.png", "scope": "mcp offline_access", "application_type": "native", "token_endpoint_auth_method": "client_secret_post"}

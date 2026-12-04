@@ -157,6 +157,21 @@ impl Documents for FakeDocuments {
     }
 }
 
+/// Whether the fetcher's URL policy accepts a client ID URL, before any address resolution.
+///
+/// Only HTTPS on port 443 without userinfo passes, and never an IP literal outside the public
+/// ranges or a local name such as `localhost` or `*.internal`.
+///
+/// ```
+/// use laravel_rust_mcp_oauth::fetch::is_fetchable_url;
+/// assert!(is_fetchable_url("https://client.example/metadata.json"));
+/// assert!(!is_fetchable_url("https://localhost/metadata.json"));
+/// assert!(!is_fetchable_url("https://user@client.example/metadata.json"));
+/// ```
+pub fn is_fetchable_url(input: &str) -> bool {
+    checked_url(input).is_ok()
+}
+
 fn checked_url(input: &str) -> Result<Url, FetchError> {
     let (_, remainder) = input.split_once("://").ok_or(FetchError::Refused)?;
     let authority = remainder.split(['/', '?', '#']).next().unwrap_or_default();

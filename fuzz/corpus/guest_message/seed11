@@ -1,0 +1,4 @@
+POST
+application/json
+server/discover
+["2.0","server/discover"]
