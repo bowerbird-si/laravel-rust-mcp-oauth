@@ -156,7 +156,10 @@ McpOAuth::revoke_all(&user).await?;                     // on suspension, passwo
 Commands:
 
 - `mcp-oauth:prune` (scheduled daily): expired codes and pending requests; tokens 30 days after they
-  expire; revoked grants after `retention_days`; DCR clients with no grant after 30 days.
+  expire; revoked grants after `retention_days`; DCR clients with no grants after 30 days; CIMD
+  registrations and invalidation markers with no grants once their metadata is older than
+  `metadata_cache_hours + metadata_max_stale_hours`. Active and retained revoked grants keep their
+  client rows.
 - `mcp-oauth:clients`: a table of clients: ID, name, family, registration method, grants, last used.
 
 ### Events
@@ -241,8 +244,11 @@ Authorization-server metadata:
   new `metadata_fetched_at` value. Client resolution refuses the marker and retries the fetch when
   `metadata_cache_hours` elapses. Invalidation takes precedence over concurrent successful fetches,
   including when it finishes last. A successful fetch inserts only if the row is still absent, or
-  updates only if `metadata_fetched_at` still matches the value observed before the fetch. A losing
-  positive write uses the current writer row.
+  updates only if `metadata_fetched_at` still matches the value observed before the fetch. On conflict,
+  the transaction keeps the callbacks that appear in both the current row and the fetched document,
+  comparing strings exactly and keeping the stored order. It retains the other metadata and advances
+  `metadata_fetched_at`. An empty intersection becomes an invalidation marker. An existing marker
+  remains unchanged on conflict. A later refresh with no conflict can register new callbacks.
   A 15-second cache lock deduplicates refreshes when the store supports exclusion. When the lock is
   held, a contender uses a usable writer row within the stale limit or shows a `temporarily_unavailable`
   problem page. With the `discard` store, every request that needs a refresh fetches the document.
@@ -395,6 +401,9 @@ version.
 - Codes, refresh tokens and pending approvals are claimed with a conditional `UPDATE … WHERE` whose
   affected-row count decides, in the same transaction as what they produce. This works on PostgreSQL,
   MySQL and SQLite.
+- CIMD reconciliation locks the current client row through the callback and timestamp update.
+  SQLite uses its write transaction for exclusion. Pruning locks eligible CIMD rows and rechecks
+  grant absence before deleting them.
 - Each set of tables serves exactly one protected resource. RFC 8707 is checked at the authorization
   and token endpoints. The table set binds stored tokens to that resource. Use different
   `table_prefix` values for applications with different resources. Changing `resource_path` keeps

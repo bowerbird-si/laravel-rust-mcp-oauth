@@ -756,6 +756,29 @@ async fn pruning_uses_each_record_types_own_cutoff() {
         .upsert_cimd_client(&client("https://client.example/id.json"), old)
         .await
         .unwrap();
+    let cimd_active = store
+        .upsert_cimd_client(&client("https://client.example/active.json"), old)
+        .await
+        .unwrap();
+    let cimd_revoked = store
+        .upsert_cimd_client(&client("https://client.example/revoked.json"), old)
+        .await
+        .unwrap();
+    let cimd_refreshed = client("https://client.example/refreshed.json");
+    store.upsert_cimd_client(&cimd_refreshed, old).await.unwrap();
+    store.upsert_cimd_client(&cimd_refreshed, now()).await.unwrap();
+    store
+        .create_or_reuse_grant("42", &cimd_active.id, "example", &[], old)
+        .await
+        .unwrap();
+    let cimd_revoked_grant = store
+        .create_or_reuse_grant("42", &cimd_revoked.id, "example", &[], old)
+        .await
+        .unwrap();
+    store
+        .revoke(&cimd_revoked_grant.id, "42", RevocationReason::User, now())
+        .await
+        .unwrap();
     let grant = store
         .create_or_reuse_grant("42", &active, "example", &[], old)
         .await
@@ -794,7 +817,7 @@ async fn pruning_uses_each_record_types_own_cutoff() {
             counts.grants,
             counts.clients
         ),
-        (1, 1, 1, 1, 2)
+        (1, 1, 1, 1, 3)
     );
     assert!(store.find_access(&digest(20)).await.unwrap().is_some());
     assert!(store.find_active_grant(&grant.id).await.unwrap().is_some());
@@ -803,8 +826,15 @@ async fn pruning_uses_each_record_types_own_cutoff() {
             .find_client("https://client.example/id.json")
             .await
             .unwrap()
-            .is_some()
+            .is_none()
     );
+    for id in [
+        &cimd_active.client_id,
+        &cimd_revoked.client_id,
+        &cimd_refreshed.client_id,
+    ] {
+        assert!(store.find_client(id).await.unwrap().is_some(), "{id} was pruned");
+    }
 }
 
 #[laravel::test(app = application)]

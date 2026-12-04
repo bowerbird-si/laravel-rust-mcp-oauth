@@ -74,6 +74,9 @@ McpOAuthServiceProvider::<model::Users<User>>::new()
 - expired codes and pending approvals;
 - tokens 30 days after they expire;
 - revoked grants after `MCP_OAUTH_RETENTION_DAYS`;
-- registered clients that never connected, after 30 days.
+- dynamic registrations at least 30 days old with no grants;
+- metadata-document registrations, including invalidation markers, with no grants when the last metadata fetch is older than `MCP_OAUTH_METADATA_CACHE_HOURS` plus `MCP_OAUTH_METADATA_MAX_STALE_HOURS` (8 days by default).
+
+Active and retained revoked grants keep their client registrations. A successful fetch can register a client again after pruning.
 
 Turn the schedule off with `MCP_OAUTH_SCHEDULE_PRUNE=false` when another application prunes the same tables.

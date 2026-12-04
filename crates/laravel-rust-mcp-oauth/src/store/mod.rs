@@ -39,6 +39,7 @@ const TOKEN: &str = "tokens";
 pub struct Store {
     prefix: String,
     integer_user_ids: bool,
+    cimd_retention: SignedDuration,
 }
 
 impl Store {
@@ -48,6 +49,9 @@ impl Store {
         Ok(Self {
             prefix: config.table_prefix.clone(),
             integer_user_ids: false,
+            cimd_retention: SignedDuration::from_secs(
+                (i64::from(config.metadata_cache_hours) + i64::from(config.metadata_max_stale_hours)) * 3600,
+            ),
         })
     }
 
@@ -106,7 +110,7 @@ impl Store {
             })
     }
 
-    /// Apply a successful fetch only to the client version observed before the fetch.
+    /// Apply a successful fetch or reconcile its callbacks with a concurrent write.
     pub(crate) async fn refresh_cimd_client(
         &self,
         observed: Option<&Client>,
@@ -114,40 +118,63 @@ impl Store {
         now: Timestamp,
     ) -> Result<Option<Client>> {
         let id = metadata.client_id.as_str();
-        if let Some(client) = observed {
-            let row = self
-                .row(CLIENT, client.id.as_str())
-                .filter(col("registration").eq("cimd"))
-                .filter(col("client_id").eq(id));
-            let row = if let Some(fetched) = client.metadata_fetched_at {
-                row.filter(col("metadata_fetched_at").eq(fetched))
+        Ok(db::transaction_with_attempts(3, async |_| {
+            let client_row = self
+                .table(CLIENT)
+                .filter(col("client_id").eq(id))
+                .filter(col("registration").eq("cimd"));
+            // Try the write before reading. SQLite acquires its write lock here even on a miss.
+            let written = if let Some(client) = observed {
+                let row = client_row.clone().filter(col("id").eq(client.id.as_str()));
+                let row = if let Some(fetched) = client.metadata_fetched_at {
+                    row.filter(col("metadata_fetched_at").eq(fetched))
+                } else {
+                    row.filter(col("metadata_fetched_at").is_null())
+                };
+                row.update(values! {
+                    name: metadata.name.as_deref(),
+                    client_uri: metadata.client_uri.as_deref(),
+                    logo_uri: metadata.logo_uri.as_deref(),
+                    redirect_uris: Json(&metadata.redirect_uris),
+                    family: metadata.family.as_str(),
+                    metadata_fetched_at: next_metadata_version(client.metadata_fetched_at, now)?,
+                    updated_at: now,
+                })
+                .await?
             } else {
-                row.filter(col("metadata_fetched_at").is_null())
+                let row = client_values(metadata, "cimd", now)
+                    .set("id", laravel::str::ulid().to_string())
+                    .set("metadata_fetched_at", now);
+                self.table(CLIENT).insert_or_ignore(row).await?
             };
-            let fetched_at = next_metadata_version(client.metadata_fetched_at, now)?;
-            row.update(values! {
-                name: metadata.name.as_deref(),
-                client_uri: metadata.client_uri.as_deref(),
-                logo_uri: metadata.logo_uri.as_deref(),
-                redirect_uris: Json(&metadata.redirect_uris),
-                family: metadata.family.as_str(),
-                metadata_fetched_at: fetched_at,
-                updated_at: now,
-            })
-            .await?;
-        } else {
-            let row = client_values(metadata, "cimd", now)
-                .set("id", laravel::str::ulid().to_string())
-                .set("metadata_fetched_at", now);
-            self.table(CLIENT).insert_or_ignore(row).await?;
-        }
 
-        // A conditional write may lose to another writer. Return only the current writer row,
-        // never the metadata supplied by this fetch.
-        Ok(self
-            .find_client(id)
-            .await?
-            .filter(|client| client.registration == "cimd" && client.client_id == id))
+            let mut current = client_row
+                .clone()
+                .lock_for_update()
+                .first::<Client>()
+                .await?
+                .filter(|client| client.client_id == id);
+            if written != 0 {
+                return Ok(current);
+            }
+            if let Some(client) = current.as_mut()
+                && !client.redirect_uris.is_empty()
+            {
+                client
+                    .redirect_uris
+                    .retain(|uri| metadata.redirect_uris.contains(uri));
+                client_row
+                    .update(values! {
+                        redirect_uris: Json(&client.redirect_uris),
+                        metadata_fetched_at: next_metadata_version(client.metadata_fetched_at, now)?,
+                        updated_at: now,
+                    })
+                    .await?;
+                return client_row.first().await;
+            }
+            Ok(current)
+        })
+        .await?)
     }
 
     /// Persist an invalidation even if this fetch started before the first registration.
@@ -853,9 +880,10 @@ impl Store {
         Ok(entries)
     }
 
-    /// Prune expired requests and codes, stale tokens and grants, and unused DCR registrations.
+    /// Prune expired requests and codes, stale tokens and grants, and unused client registrations.
     pub async fn prune(&self, now: Timestamp, retention_days: u32) -> Result<Pruned> {
         let cutoff = days_before(now, 30);
+        let cimd_cutoff = now.saturating_sub(self.cimd_retention).unwrap_or(Timestamp::MIN);
         Ok(db::transaction_with_attempts(3, async |_| {
             let pending = self
                 .table(PENDING)
@@ -900,13 +928,35 @@ impl Store {
             let grants_for_client = self
                 .table(GRANT)
                 .filter(col("mcp_oauth_client_id").eq(col(client_id)));
-            let clients = self
+            let mut clients = self
                 .table(CLIENT)
                 .filter(col("registration").eq("dcr"))
                 .filter(col("created_at").le(cutoff))
-                .filter(!exists(grants_for_client))
+                .filter(!exists(grants_for_client.clone()))
                 .delete()
                 .await?;
+
+            let unused_cimd = self
+                .table(CLIENT)
+                .filter(col("registration").eq("cimd"))
+                .filter(col("metadata_fetched_at").lt(cimd_cutoff))
+                .filter(!exists(grants_for_client));
+            // An approval may create a grant while we wait for its client lock. Recheck
+            // grant absence in the DELETE after acquiring the locks.
+            let ids = unused_cimd
+                .clone()
+                .select(["id"])
+                .order_by(col("id").asc())
+                .lock_for_update()
+                .get::<String>()
+                .await?;
+            for batch in ids.chunks(500) {
+                clients += unused_cimd
+                    .clone()
+                    .filter(col("id").is_in(batch.iter().map(String::as_str)))
+                    .delete()
+                    .await?;
+            }
             Ok(Pruned {
                 pending,
                 codes,
