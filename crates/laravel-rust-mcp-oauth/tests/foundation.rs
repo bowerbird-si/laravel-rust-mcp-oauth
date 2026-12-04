@@ -1,5 +1,7 @@
-//! SQLite integration tests of the Laravel OAuth foundation.
+//! Integration tests of the Laravel OAuth foundation on all supported databases.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support_db;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -21,6 +23,7 @@ use laravel_rust_mcp_oauth::provider::McpOAuthServiceProvider;
 use laravel_rust_mcp_oauth::store::{
     Approval, Authorization, ClientMetadata, CodeExchange, Digest, RefreshExchange, Store, TokenPair,
 };
+use support_db::{Backend, TABLES};
 
 #[derive(Clone)]
 struct User;
@@ -44,8 +47,12 @@ struct Users;
 impl UserProvider for Users {
     type User = User;
 
-    async fn find(&self, _: &String) -> laravel::Result<Option<User>> {
-        Ok(None)
+    async fn find(&self, id: &String) -> laravel::Result<Option<User>> {
+        let exists = db::table("writer_only_users")
+            .filter(col("id").eq(id))
+            .exists()
+            .await?;
+        Ok(exists.then_some(User))
     }
     async fn find_for_login(&self, _: &str) -> laravel::Result<Option<User>> {
         Ok(None)
@@ -111,24 +118,20 @@ fn pair(index: u64, now: Timestamp) -> TokenPair {
     }
 }
 
-#[laravel::test(app = application)]
-async fn bundled_migrations_create_the_five_tables_and_commands_run(app: Application) {
-    for name in [
-        "oauth_clients",
-        "grants",
-        "authorization_requests",
-        "authorization_codes",
-        "tokens",
-    ] {
-        assert!(
-            db::default_connection()
-                .unwrap()
-                .schema()
-                .has_table(format!("mcp_{name}"))
-                .await
-                .unwrap()
-        );
-    }
+async fn migrations_and_commands(app: Application) {
+    app.scope(async || {
+        for name in TABLES {
+            assert!(
+                db::default_connection()
+                    .unwrap()
+                    .schema()
+                    .has_table(name)
+                    .await
+                    .unwrap()
+            );
+        }
+    })
+    .await;
     app.command("mcp-oauth:clients")
         .await
         .assert_successful()
@@ -269,8 +272,7 @@ async fn cimd_upsert_retains_its_id_and_does_not_replace_a_dcr_registration() {
     );
 }
 
-#[laravel::test(app = application)]
-async fn grant_reuse_and_revoke_all_apply_to_integer_and_string_account_ids() {
+async fn grant_reuse_and_revoke_all() {
     let store = laravel::resolve::<Store>().await.unwrap();
     let events = event::fake();
     let first = store
@@ -391,22 +393,11 @@ async fn race<T: Send + 'static, F: Future<Output = T> + Send + 'static>(
             future.await
         })
     };
-    let first = launch(attempt(10));
-    let second = launch(attempt(20));
-    (first.await.unwrap(), second.await.unwrap())
+    let (first, second) = tokio::join!(launch(attempt(10)), launch(attempt(20)));
+    (first.unwrap(), second.unwrap())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn concurrent_claims_have_one_winner_on_distinct_sqlite_connections() {
-    let directory = tempfile::tempdir().unwrap();
-    let database = format!(
-        "sqlite://{}?mode=rwc&journal_mode=wal",
-        directory.path().join("oauth.sqlite").display()
-    );
-    // Unlike refresh_database, an ordinary migrated file database does not pin the test to one connection.
-    let app = builder().with_env("DATABASE_URL", database).create();
-    app.command("migrate --force").await.assert_successful();
-
+async fn competing_pending_decisions(app: Application) {
     let pending = app
         .scope(async || {
             let store = laravel::resolve::<Store>().await.unwrap();
@@ -438,78 +429,156 @@ async fn concurrent_claims_have_one_winner_on_distinct_sqlite_connections() {
                     })
                     .await
                     .unwrap()
-                    .map(|decision| (index, decision.approved.unwrap().0.id))
             })
             .await
         }
     })
     .await;
     assert_ne!(a.is_some(), b.is_some());
-    let (code_hash, grant) = a.or(b).unwrap();
+    let (grant, code_id) = a.or(b).unwrap().approved.unwrap();
 
+    app.scope(async || {
+        let store = laravel::resolve::<Store>().await.unwrap();
+        assert!(store.find_live_pending(&pending, now()).await.unwrap().is_none());
+        assert_eq!(store.connections("42").await.unwrap().len(), 1);
+        assert_eq!(store.code(code_id).await.unwrap().unwrap().grant_id, grant.id);
+        assert_eq!(db::table("mcp_authorization_codes").count().await.unwrap(), 1);
+    })
+    .await;
+}
+
+async fn race_grant(store: &Store) -> String {
+    let client = store
+        .insert_dcr_client(&client("mcp_c_parallel"), now())
+        .await
+        .unwrap();
+    store
+        .create_or_reuse_grant("42", &client, "example", &authorization().scopes, now())
+        .await
+        .unwrap()
+        .id
+}
+
+async fn competing_code_exchanges(app: Application) {
+    app.scope(async || {
+        let store = laravel::resolve::<Store>().await.unwrap();
+        let grant = race_grant(&store).await;
+        store
+            .insert_code(&grant, &digest(1), &authorization(), seconds(now(), 300), now())
+            .await
+            .unwrap();
+    })
+    .await;
     let (a, b) = race(|index| {
         let app = app.clone();
         async move {
             app.scope(async || {
                 let store = laravel::resolve::<Store>().await.unwrap();
                 let result = store
-                    .exchange_code(&digest(code_hash), now(), |_, _| Some(pair(index + 10, now())))
+                    .exchange_code(&digest(1), now(), |_, _| Some(pair(index, now())))
                     .await
                     .unwrap();
-                (index + 10, result)
+                (index, result)
             })
             .await
         }
     })
     .await;
-    let issued_access = match (a, b) {
-        ((key, CodeExchange::Issued(_)), (_, CodeExchange::Replayed))
-        | ((_, CodeExchange::Replayed), (key, CodeExchange::Issued(_))) => key,
+    let (issued_access, losing_access) = match (a, b) {
+        ((winner, CodeExchange::Issued(_)), (loser, CodeExchange::Replayed))
+        | ((loser, CodeExchange::Replayed), (winner, CodeExchange::Issued(_))) => (winner, loser),
         _ => panic!("a code exchange must issue once and replay once"),
     };
+    app.scope(async || {
+        let store = laravel::resolve::<Store>().await.unwrap();
+        assert_eq!(
+            store
+                .find_access(&digest(issued_access))
+                .await
+                .unwrap()
+                .unwrap()
+                .revoked_at,
+            Some(now())
+        );
+        assert!(store.find_access(&digest(losing_access)).await.unwrap().is_none());
+    })
+    .await;
+}
 
-    let observed = app
-        .scope(async || {
+async fn competing_refresh_rotations(app: Application) {
+    app.scope(async || {
+        let store = laravel::resolve::<Store>().await.unwrap();
+        let grant = race_grant(&store).await;
+        store
+            .insert_pair(&grant, None, &pair(100, now()), now())
+            .await
+            .unwrap()
+            .unwrap();
+    })
+    .await;
+
+    let mut previous_successor = None;
+    for (offset, at) in [(0, now()), (100, seconds(now(), 1))] {
+        let observed = app
+            .scope(async || {
+                let store = laravel::resolve::<Store>().await.unwrap();
+                store.find_refresh(&digest(101)).await.unwrap().unwrap()
+            })
+            .await;
+        let (a, b) = race(|index| {
+            let app = app.clone();
+            let observed = observed.clone();
+            async move {
+                app.scope(async || {
+                    let result = laravel::resolve::<Store>()
+                        .await
+                        .unwrap()
+                        .rotate_refresh(&observed, at, 120, |_, _| Some(pair(index + offset, at)))
+                        .await
+                        .unwrap();
+                    (index + offset, result)
+                })
+                .await
+            }
+        })
+        .await;
+        let (winner, successor, loser) = match (a, b) {
+            ((winner, RefreshExchange::Issued(id)), (loser, RefreshExchange::Contended))
+            | ((loser, RefreshExchange::Contended), (winner, RefreshExchange::Issued(id))) => {
+                (winner, id, loser)
+            }
+            _ => panic!("a refresh rotation must issue once and contend once"),
+        };
+        app.scope(async || {
             let store = laravel::resolve::<Store>().await.unwrap();
+            let original = store.find_refresh(&digest(101)).await.unwrap().unwrap();
+            assert_eq!(original.replaced_by_id, Some(successor));
+            assert_eq!(original.revoked_at, Some(now()));
+            assert!(store.find_access(&digest(loser)).await.unwrap().is_none());
             assert!(
                 store
-                    .find_access(&digest(issued_access))
+                    .find_access(&digest(winner))
                     .await
                     .unwrap()
                     .unwrap()
                     .revoked_at
-                    .is_some()
+                    .is_none()
             );
-            store
-                .insert_pair(&grant, None, &pair(100, now()), now())
-                .await
-                .unwrap()
-                .unwrap();
-            store.find_refresh(&digest(101)).await.unwrap().unwrap()
+            if let Some(previous) = previous_successor {
+                assert_eq!(
+                    store
+                        .find_access(&digest(previous))
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .revoked_at,
+                    Some(at)
+                );
+            }
         })
         .await;
-
-    let outcomes = race(|index| {
-        let app = app.clone();
-        let observed = observed.clone();
-        async move {
-            app.scope(async || {
-                laravel::resolve::<Store>()
-                    .await
-                    .unwrap()
-                    .rotate_refresh(&observed, now(), 120, |_, _| Some(pair(index + 50, now())))
-                    .await
-                    .unwrap()
-            })
-            .await
-        }
-    })
-    .await;
-    assert!(matches!(
-        outcomes,
-        (RefreshExchange::Issued(_), RefreshExchange::Contended)
-            | (RefreshExchange::Contended, RefreshExchange::Issued(_))
-    ));
+        previous_successor = Some(winner);
+    }
 }
 
 #[laravel::test(app = application)]
@@ -621,7 +690,6 @@ async fn a_bad_exchange_spends_the_code_and_replay_of_a_used_successor_revokes_t
     assert_eq!(events.dispatched::<GrantRevoked>().len(), 1);
 }
 
-#[laravel::test(app = application)]
 async fn pruning_uses_each_record_types_own_cutoff() {
     let store = laravel::resolve::<Store>().await.unwrap();
     let old = seconds(now(), -100 * 86_400);
@@ -729,3 +797,133 @@ async fn application_owned_integer_columns_accept_decimal_ids() {
             .unwrap()
     );
 }
+
+async fn reads_use_the_writer(app: Application) {
+    app.scope(async || {
+        let store = laravel::resolve::<Store>().await.unwrap();
+        db::query!("CREATE TABLE writer_only_users (id VARCHAR(255) PRIMARY KEY)")
+            .statement()
+            .await
+            .unwrap();
+        let user_id = User.auth_id();
+        db::table("writer_only_users")
+            .insert(values! { id: &user_id })
+            .await
+            .unwrap();
+        let registration = client("mcp_c_writer");
+        let client_id = store.insert_dcr_client(&registration, now()).await.unwrap();
+        let grant = store
+            .create_or_reuse_grant(&user_id, &client_id, "example", &[], now())
+            .await
+            .unwrap();
+        let tokens = store
+            .insert_pair(&grant.id, None, &pair(10, now()), now())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // The reader can answer queries but cannot see any of the writer's tables.
+        db::query!("SELECT 1").select().await.unwrap();
+        for table in [
+            "writer_only_users",
+            "mcp_oauth_clients",
+            "mcp_grants",
+            "mcp_tokens",
+        ] {
+            assert!(
+                db::table(table).exists().await.is_err(),
+                "{table} was visible to the reader"
+            );
+        }
+        assert_eq!(
+            store
+                .find_client(&registration.client_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            client_id
+        );
+        assert_eq!(
+            store.find_active_grant(&grant.id).await.unwrap().unwrap().id,
+            grant.id
+        );
+        assert_eq!(store.find_access(&digest(10)).await.unwrap().unwrap().id, tokens);
+        assert_eq!(store.find_refresh(&digest(11)).await.unwrap().unwrap().id, tokens);
+        assert_eq!(
+            store
+                .find_user(&Users, &user_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .auth_id(),
+            user_id
+        );
+    })
+    .await;
+}
+
+macro_rules! storage_tests {
+    ($module:ident, $backend:expr) => {
+        mod $module {
+            use super::*;
+
+            #[tokio::test]
+            async fn bundled_migrations_create_five_tables_and_commands_run() {
+                $backend
+                    .run(builder(), false, migrations_and_commands)
+                    .await;
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn two_pending_decisions_have_one_winner() {
+                $backend
+                    .run(builder(), false, competing_pending_decisions)
+                    .await;
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn two_code_exchanges_have_one_winner() {
+                $backend
+                    .run(builder(), false, competing_code_exchanges)
+                    .await;
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn two_refresh_rotations_have_one_winner_before_and_during_grace() {
+                $backend
+                    .run(builder(), false, competing_refresh_rotations)
+                    .await;
+            }
+
+            #[tokio::test]
+            async fn grants_are_reused_and_revoke_all_is_scoped_to_the_account() {
+                $backend
+                    .run(builder(), false, |app| async move {
+                        app.scope(grant_reuse_and_revoke_all).await;
+                    })
+                    .await;
+            }
+
+            #[tokio::test]
+            async fn prune_applies_each_record_types_cutoff() {
+                $backend
+                    .run(builder(), false, |app| async move {
+                        app.scope(pruning_uses_each_record_types_own_cutoff).await;
+                    })
+                    .await;
+            }
+
+            #[tokio::test]
+            async fn client_grant_token_and_user_reads_use_the_writer() {
+                $backend.run(builder(), true, reads_use_the_writer).await;
+            }
+        }
+    };
+}
+
+storage_tests!(sqlite, Backend::Sqlite);
+#[cfg(feature = "postgres")]
+storage_tests!(postgres, Backend::Postgres);
+#[cfg(feature = "mysql")]
+storage_tests!(mysql, Backend::Mysql);
