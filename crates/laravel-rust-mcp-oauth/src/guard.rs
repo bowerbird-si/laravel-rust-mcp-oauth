@@ -114,7 +114,7 @@ impl<U: Authenticatable> Middleware for McpAuthenticate<U> {
         let settings = config.section::<McpOAuthConfig>();
         let urls = Urls::new(&config.app.url, &settings.resource_path, &settings.route_prefix);
         let challenge_scopes = if self.scopes.is_empty() {
-            &settings.scopes
+            &settings.scopes[..settings.scopes.len().min(1)]
         } else {
             &self.scopes
         };

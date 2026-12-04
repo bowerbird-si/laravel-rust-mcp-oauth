@@ -65,6 +65,8 @@ WWW-Authenticate: Bearer resource_metadata="https://app.example/.well-known/oaut
 Cache-Control: no-store
 ```
 
+The challenge offers the first configured scope (`mcp` by default) and `offline_access`. If you set `require_scopes` on a route, the challenge offers those scopes and `offline_access`.
+
 ## Connect an assistant
 
 Add `https://app.example/mcp` as a custom connector or remote MCP server in your assistant. It opens your approval page in the browser. Log in if you aren't already, click **Connect**, and the assistant is connected.

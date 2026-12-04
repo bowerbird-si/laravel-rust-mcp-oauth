@@ -1,6 +1,6 @@
 //! Clean client names for display and detect names that imitate protected brands.
 
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 /// Remove controls and formatting, collapse whitespace and keep at most 120 characters.
 ///
@@ -58,12 +58,16 @@ fn is_format(ch: char) -> bool {
 /// assert_eq!(fold("Ｃhat-G\u{200d}PT"), "chatgpt");
 /// ```
 pub fn fold(name: &str) -> String {
+    folded_chars(name).filter(|ch| ch.is_alphanumeric()).collect()
+}
+
+fn folded_chars(name: &str) -> impl Iterator<Item = char> {
     name.chars()
         .filter(|&ch| !is_format(ch))
         .nfkc()
         .map(|ch| match ch {
             'Ν' => 'n',
-            'Ӏ' => 'i',
+            'Ӏ' | 'ı' => 'i',
             'ӏ' => 'l',
             _ => ch,
         })
@@ -89,24 +93,52 @@ pub fn fold(name: &str) -> String {
             'ζ' => 'z',
             _ => ch,
         })
-        .filter(|ch| ch.is_alphanumeric())
-        .collect()
+        .filter(|&ch| ch.is_alphanumeric() || !is_combining_mark(ch))
 }
 
-/// Return the longest protected name whose nonempty fold appears in the supplied name.
+/// Return the longest protected name that matches a sequence of whole folded words.
+///
+/// The entire name also matches when its fold equals the protected name with separators removed.
 ///
 /// ```
 /// use laravel_rust_mcp_oauth::protocol::names::lookalike_of;
 /// assert_eq!(lookalike_of("Сlaude Code Helper", &["Claude", "Claude Code"]), Some("Claude Code".into()));
 /// ```
 pub fn lookalike_of(name: &str, protected: &[&str]) -> Option<String> {
-    let candidate = fold(name);
+    let candidate = folded_chars(name).collect::<String>();
+    let words = split_words(&candidate);
+    let joined = words.concat();
     protected
         .iter()
-        .map(|&name| (name, fold(name)))
-        .filter(|(_, folded)| !folded.is_empty() && candidate.contains(folded))
-        .max_by_key(|(_, folded)| folded.chars().count())
+        .filter_map(|&name| {
+            let folded = folded_chars(name).collect::<String>();
+            let protected_words = split_words(&folded);
+            if protected_words.is_empty() {
+                return None;
+            }
+            let matches = words
+                .windows(protected_words.len())
+                .any(|window| window == protected_words)
+                || joined == protected_words.concat();
+            matches.then(|| {
+                (
+                    name,
+                    protected_words
+                        .iter()
+                        .map(|word| word.chars().count())
+                        .sum::<usize>(),
+                )
+            })
+        })
+        .max_by_key(|&(_, length)| length)
         .map(|(name, _)| name.to_owned())
+}
+
+fn split_words(folded: &str) -> Vec<&str> {
+    folded
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect()
 }
 
 #[cfg(test)]
@@ -162,6 +194,37 @@ mod tests {
             assert_eq!(lookalike_of(name, protected).as_deref(), Some(canonical));
         }
         for name in ["C1oud", "C1aud", "0penAPI", "Open Tools 10"] {
+            assert_eq!(lookalike_of(name, protected), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn matches_whole_words_or_the_entire_name_without_separators() {
+        let protected = &["Claude", "OpenAI", "ChatGPT", "Cursor", "Codex", "Example Brand"];
+        for (name, expected) in [
+            ("Claude", "Claude"),
+            ("CIaude", "Claude"),
+            ("Cıaude", "Claude"),
+            ("Claude Helper", "Claude"),
+            ("Сlaude", "Claude"),
+            ("Cl aude", "Claude"),
+            ("C-l-a-u-d-e", "Claude"),
+            ("0penAI", "OpenAI"),
+            ("Open AI", "OpenAI"),
+            ("ChatGPT Plus", "ChatGPT"),
+            ("A Helper for Example—Brand", "Example Brand"),
+        ] {
+            assert_eq!(lookalike_of(name, protected).as_deref(), Some(expected), "{name}");
+        }
+        for name in [
+            "Open Album",
+            "Clauden",
+            "Chatter",
+            "Cursory Notes",
+            "Codexa",
+            "Open AI Helper",
+            "Examples Branding",
+        ] {
             assert_eq!(lookalike_of(name, protected), None, "{name}");
         }
     }

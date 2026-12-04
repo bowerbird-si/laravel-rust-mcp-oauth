@@ -3,7 +3,6 @@ use serde_json::json;
 
 use crate::{
     clients::valid_client_id,
-    events::RevocationReason,
     protocol::{
         dcr, metadata, pkce, resource, scope,
         secret::{self, Secret, TokenKind},
@@ -315,32 +314,18 @@ pub(super) async fn revoke(
 async fn revoke_grant(config: &McpOAuthConfig, store: &Store, request: Request) -> HttpResult<Response> {
     limit("revoke", request.ip(), config.tokens_per_minute, false).await?;
     let input = form(request).await?;
+    let client_id =
+        argument(&input, "client_id").ok_or_else(|| Failure::request("client_id is required."))?;
     let token = argument(&input, "token").ok_or_else(|| Failure::request("token is required."))?;
     if !secret::fits(token) {
         return Err(Failure::request("The token is empty or too long."));
     }
-    let hash = digest(token)?;
-    let token = match store.find_access(&hash).await? {
-        Some(token) => Some(token),
-        None => store.find_refresh(&hash).await?,
-    };
-    if let Some(token) = token {
-        let owned = match argument(&input, "client_id") {
-            Some(client_id) if valid_client_id(client_id) => match stored_client(store, client_id).await? {
-                Some(client) => store
-                    .find_active_grant(&token.grant_id)
-                    .await?
-                    .is_some_and(|grant| grant.client_id == client.id),
-                None => false,
-            },
-            Some(_) => false,
-            None => true,
-        };
-        if owned {
-            store
-                .revoke_token_grant(&token, RevocationReason::User, now())
-                .await?;
-        }
+    if valid_client_id(client_id)
+        && let Some(client) = stored_client(store, client_id).await?
+    {
+        store
+            .revoke_live_token_grant(&digest(token)?, &client.id, now())
+            .await?;
     }
     Ok(json(json!({}), StatusCode::OK))
 }

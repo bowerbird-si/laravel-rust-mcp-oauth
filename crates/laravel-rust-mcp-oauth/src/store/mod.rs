@@ -378,7 +378,7 @@ impl Store {
         .await?)
     }
 
-    /// Revoke the grant behind a token, as required by the revocation endpoint.
+    /// Revoke the grant identified by a stored token row.
     pub async fn revoke_token_grant(
         &self,
         token: &Token,
@@ -387,6 +387,41 @@ impl Store {
     ) -> Result<bool> {
         let id = token.grant_id.as_str();
         Ok(db::transaction(async |_| self.revoke_one(self.active_grant(id), id, reason, now).await).await?)
+    }
+
+    pub(crate) async fn revoke_live_token_grant(
+        &self,
+        digest: &Digest,
+        client: &str,
+        now: Timestamp,
+    ) -> Result<()> {
+        let hash = digest.as_str();
+        let live_token = self.table(TOKEN).filter(col("revoked_at").is_null()).filter(any([
+            col("access_hash").eq(hash) & col("access_expires_at").gt(now),
+            col("refresh_hash").eq(hash) & col("refresh_expires_at").gt(now),
+        ]));
+        let Some(token) = live_token.clone().first::<Token>().await? else {
+            return Ok(());
+        };
+        Ok(db::transaction(async |_| {
+            let grant = self
+                .active_grant(&token.grant_id)
+                .filter(col("mcp_oauth_client_id").eq(client));
+            if Self::lock_grant(grant.clone()).await?.is_some()
+                && live_token
+                    .filter(col("id").eq(token.id))
+                    .select(["id"])
+                    .lock_for_update()
+                    .first::<i64>()
+                    .await?
+                    .is_some()
+            {
+                self.revoke_one(grant, &token.grant_id, RevocationReason::User, now)
+                    .await?;
+            }
+            Ok(())
+        })
+        .await?)
     }
 
     async fn revoke_one(
@@ -678,7 +713,10 @@ impl Store {
     }
 
     async fn lock_active_grant(&self, id: &str) -> laravel::Result<Option<Grant>> {
-        let query = self.active_grant(id);
+        Self::lock_grant(self.active_grant(id)).await
+    }
+
+    async fn lock_grant(query: Builder) -> laravel::Result<Option<Grant>> {
         query.update(values! { id: col("id") }).await?;
         query.lock_for_update().first().await
     }
@@ -927,31 +965,31 @@ impl Store {
             let client_id = format!("{}.id", self.name(CLIENT));
             let grants_for_client = self
                 .table(GRANT)
-                .filter(col("mcp_oauth_client_id").eq(col(client_id)));
-            let mut clients = self
+                .filter(col("mcp_oauth_client_id").eq(col(&client_id)));
+            let live_pending_for_client = self
+                .table(PENDING)
+                .filter(col("mcp_oauth_client_id").eq(col(client_id)))
+                .filter(col("expires_at").gt(now));
+            let unused_clients = self
                 .table(CLIENT)
-                .filter(col("registration").eq("dcr"))
-                .filter(col("created_at").le(cutoff))
-                .filter(!exists(grants_for_client.clone()))
-                .delete()
-                .await?;
-
-            let unused_cimd = self
-                .table(CLIENT)
-                .filter(col("registration").eq("cimd"))
-                .filter(col("metadata_fetched_at").lt(cimd_cutoff))
-                .filter(!exists(grants_for_client));
-            // An approval may create a grant while we wait for its client lock. Recheck
-            // grant absence in the DELETE after acquiring the locks.
-            let ids = unused_cimd
+                .filter(any([
+                    col("registration").eq("dcr") & col("created_at").le(cutoff),
+                    col("registration").eq("cimd") & col("metadata_fetched_at").lt(cimd_cutoff),
+                ]))
+                .filter(!exists(grants_for_client))
+                .filter(!exists(live_pending_for_client));
+            // A grant or pending approval may appear while we wait for the client lock.
+            // Recheck both in the DELETE after acquiring the locks.
+            let ids = unused_clients
                 .clone()
                 .select(["id"])
                 .order_by(col("id").asc())
                 .lock_for_update()
                 .get::<String>()
                 .await?;
+            let mut clients = 0;
             for batch in ids.chunks(500) {
-                clients += unused_cimd
+                clients += unused_clients
                     .clone()
                     .filter(col("id").is_in(batch.iter().map(String::as_str)))
                     .delete()

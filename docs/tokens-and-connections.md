@@ -29,7 +29,7 @@ If an old refresh token comes back:
 
 ## Revocation
 
-`POST /oauth/revoke` with any of a grant's tokens revokes the whole grant, so an assistant that disconnects leaves nothing usable behind.
+`POST /oauth/revoke` requires the form fields `client_id` and `token`. A missing field returns `400 invalid_request`. A live access or refresh token issued to that client revokes the whole grant and returns `200 {}`. Unknown, expired and revoked tokens, and tokens issued to another client, return `200 {}` and leave the grant unchanged.
 If the request supplies a `client_id` that does not own the token, it returns `200 {}` and the grant
 stays active. The endpoint applies its own per-address `MCP_OAUTH_TOKENS_PER_MINUTE` limit.
 
@@ -81,9 +81,9 @@ McpOAuthServiceProvider::<model::Users<User>>::new()
 - expired codes and pending approvals;
 - tokens 30 days after they expire;
 - revoked grants after `MCP_OAUTH_RETENTION_DAYS`;
-- dynamic registrations at least 30 days old with no grants;
-- metadata-document registrations, including invalidation markers, with no grants when the last metadata fetch is older than `MCP_OAUTH_METADATA_CACHE_HOURS` plus `MCP_OAUTH_METADATA_MAX_STALE_HOURS` (8 days by default).
+- unused dynamic registrations at least 30 days old;
+- unused metadata-document registrations, including invalidation markers, when the last metadata fetch is older than `MCP_OAUTH_METADATA_CACHE_HOURS` plus `MCP_OAUTH_METADATA_MAX_STALE_HOURS` (8 days by default).
 
-Active and retained revoked grants keep their client registrations. A successful fetch can register a client again after pruning.
+Active grants, retained revoked grants and unexpired pending approvals keep their client registrations. A successful fetch can register a client again after pruning.
 
 Turn the schedule off with `MCP_OAUTH_SCHEDULE_PRUNE=false` when another application prunes the same tables.

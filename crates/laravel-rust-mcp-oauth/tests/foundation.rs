@@ -929,6 +929,36 @@ async fn pruning_uses_each_record_types_own_cutoff() {
     }
 }
 
+async fn pruning_preserves_clients_until_their_pending_approvals_expire() {
+    let store = laravel::resolve::<Store>().await.unwrap();
+    let created = seconds(now(), -45 * 86_400);
+    let expiry = seconds(created, 60 * 86_400);
+    let cimd = client("https://client.example/pending.json");
+    let dcr = client("mcp_c_pending");
+    let cimd_row = store.upsert_cimd_client(&cimd, created).await.unwrap();
+    let dcr_row = store.insert_dcr_client(&dcr, created).await.unwrap();
+    let metadata_pending = store
+        .insert_pending(&cimd_row.id, &authorization(), None, expiry, created)
+        .await
+        .unwrap();
+    let dynamic_pending = store
+        .insert_pending(&dcr_row, &authorization(), None, expiry, created)
+        .await
+        .unwrap();
+
+    let pruned = store.prune(now(), 90).await.unwrap();
+    assert_eq!((pruned.clients, pruned.pending), (0, 0));
+    for pending in [&metadata_pending, &dynamic_pending] {
+        assert!(store.find_live_pending(pending, now()).await.unwrap().is_some());
+    }
+
+    let pruned = store.prune(expiry, 90).await.unwrap();
+    assert_eq!((pruned.clients, pruned.pending), (2, 2));
+    for client in [&cimd.client_id, &dcr.client_id] {
+        assert!(store.find_client(client).await.unwrap().is_none());
+    }
+}
+
 #[laravel::test(app = application)]
 async fn application_owned_integer_columns_accept_decimal_ids() {
     db::default_connection()
@@ -1089,6 +1119,16 @@ macro_rules! storage_tests {
                 $backend
                     .run(builder(), false, |app| async move {
                         app.scope(pruning_uses_each_record_types_own_cutoff).await;
+                    })
+                    .await;
+            }
+
+            #[tokio::test]
+            async fn prune_keeps_clients_with_live_pending_approvals() {
+                $backend
+                    .run(builder(), false, |app| async move {
+                        app.scope(pruning_preserves_clients_until_their_pending_approvals_expire)
+                            .await;
                     })
                     .await;
             }

@@ -346,7 +346,10 @@ async fn php_style_tables_support_route_authentication_rotation_replay_and_revoc
         .await;
     app.post("/mcp").token(&independent.access).await.assert_ok();
     app.post("/oauth/revoke")
-        .form([("token", independent.refresh.as_str())])
+        .form([
+            ("client_id", independent.client_id.as_str()),
+            ("token", independent.refresh.as_str()),
+        ])
         .await
         .assert_ok()
         .assert_exact_json(json!({}));

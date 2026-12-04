@@ -109,9 +109,9 @@ Answers:
 
 Every answer carries `Cache-Control: no-store` and a JSON body
 `{"error": "...", "error_description": "..."}`. A 401 without a token has no `error` attribute in the
-header (RFC 6750 §3.1). The 401 scope lists the route's required scopes when set and otherwise the
-configured scopes. It appends `offline_access` and lists each scope once. Quoted strings in the header
-are escaped.
+header (RFC 6750 §3.1). The 401 challenge advertises the route's required scopes when set. Otherwise,
+it advertises only the default scope, the first configured scope. It appends `offline_access` and lists
+each scope once. Quoted strings in the header are escaped.
 
 ### Use the grant
 
@@ -158,11 +158,11 @@ McpOAuth::revoke_all(&user).await?;                     // on suspension, passwo
 
 Commands:
 
-- `mcp-oauth:prune` (scheduled daily): expired codes and pending requests; tokens 30 days after they
-  expire; revoked grants after `retention_days`; DCR clients with no grants after 30 days; CIMD
-  registrations and invalidation markers with no grants once their metadata is older than
-  `metadata_cache_hours + metadata_max_stale_hours`. Active and retained revoked grants keep their
-  client rows.
+- `mcp-oauth:prune` runs daily. It removes expired codes and pending requests, tokens 30 days after
+  expiry, and revoked grants after `retention_days`. It removes unused DCR clients after 30 days and
+  unused CIMD registrations and invalidation markers once their metadata is older than
+  `metadata_cache_hours + metadata_max_stale_hours`. An active or retained revoked grant or an unexpired
+  pending approval keeps its client row. Pruning rechecks both under the client lock before deleting.
 - `mcp-oauth:clients`: a table of clients: ID, name, family, registration method, grants, last used.
 
 ### Events
@@ -198,7 +198,7 @@ async fn expired_tokens_are_refused(app: Application) -> laravel::Result<()> {
 | `GET /oauth/authorize` | `web` | Validates the request, stores a pending approval, redirects to it |
 | `GET`, `POST /oauth/authorize/{pending}` | `web` | The approval page and the decision |
 | `POST /oauth/token` | no group | `authorization_code` and `refresh_token` |
-| `POST /oauth/revoke` | no group | RFC 7009; `200 {}` for known and unknown tokens, subject to the per-address rate limit |
+| `POST /oauth/revoke` | no group | RFC 7009. Requires `client_id` and `token` and uses a per-address rate limit |
 
 "No group" means `routing().routes(..)`: no `/api` prefix, no session, no CSRF. The `/oauth` prefix is
 configurable. Every advertised URL is built from `APP_URL` and config, never from the request's `Host` or
@@ -310,9 +310,10 @@ pub struct ApprovalView {
 - **LocalProgram** means a known client registration uses a loopback or private-use callback. The page
   asks “Connect a program on this computer to {service}?” and says “It says it is {claims}. Only continue
   if you just started it yourself.” The view puts the known client's name in `app.claimed_name`.
-- **Lookalike:** an unreviewed app whose name, after NFKC and a confusables fold, matches a known client or
-  a protected name ("Anthropic", "OpenAI", and the app's own list) gets a warning that tells the person
-  to cancel.
+- **Lookalike** means an unreviewed app's name matches a known client or a protected name ("Anthropic",
+  "OpenAI", and the app's own list). The page tells the person to cancel. After NFKC and a
+  confusables fold, a match requires the protected name as a contiguous sequence of whole words or
+  equality of the entire names with separators removed.
 - The page sends `Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options: DENY`,
   `Cache-Control: private, no-store` and `Referrer-Policy: same-origin`.
 - `decision=approve` consumes the pending approval atomically, creates or reuses the grant for the same
@@ -362,11 +363,11 @@ Refresh rotation, per refresh token: `active` → used → `rotated` → after t
   detection, even if it has a successor and would otherwise qualify for the retry window.
 - A code used twice revokes every token issued from it.
 
-`POST /oauth/revoke` with an access or a refresh token revokes the token's **whole grant**, so a client
-that disconnects leaves nothing usable behind. A supplied `client_id` must own the token for revocation
-to take effect. An unknown token or a token issued to a different client returns the same `200 {}` as
-a successful revocation. This endpoint uses its own per-address `tokens_per_minute` limit and responds
-with `429` and `Retry-After` when the limit is reached.
+`POST /oauth/revoke` requires form fields `client_id` and `token`. A missing field returns
+`400 invalid_request`. A live access or refresh token issued to that client revokes the token's **whole
+grant** and returns `200 {}`. Unknown, expired and revoked tokens, and tokens issued to a different
+client, also return `200 {}` and leave the grant unchanged. This endpoint uses its own per-address
+`tokens_per_minute` limit and responds with `429` and `Retry-After` when the limit is reached.
 
 ## Configuration
 
@@ -414,8 +415,8 @@ version.
   affected-row count decides, in the same transaction as what they produce. This works on PostgreSQL,
   MySQL and SQLite.
 - CIMD reconciliation locks the current client row through the callback and timestamp update.
-  SQLite uses its write transaction for exclusion. Pruning locks eligible CIMD rows and rechecks
-  grant absence before deleting them.
+  SQLite uses its write transaction for exclusion. Pruning locks eligible client rows and rechecks
+  for grants and unexpired pending approvals before deleting them.
 - Each set of tables serves exactly one protected resource. RFC 8707 is checked at the authorization
   and token endpoints. The table set binds stored tokens to that resource. Use different
   `table_prefix` values for applications with different resources. Changing `resource_path` keeps

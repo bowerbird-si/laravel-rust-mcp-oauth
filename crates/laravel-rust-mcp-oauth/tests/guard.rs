@@ -295,13 +295,16 @@ async fn the_missing_token_challenge_uses_config_and_omits_error_attributes(app:
 }
 
 #[tokio::test]
-async fn challenges_use_the_configured_scopes_only_when_the_route_has_no_required_scopes() {
+async fn challenges_offer_only_the_default_or_required_scopes_and_offline_access() {
     let app = builder()
-        .with_env("MCP_OAUTH_SCOPES", "mcp extra mcp offline_access")
+        .with_env(
+            "MCP_OAUTH_SCOPES",
+            "workspace:read mcp:write mcp:admin offline_access",
+        )
         .refresh_database()
         .create();
     for (route, scopes) in [
-        ("/identity", "mcp extra offline_access"),
+        ("/identity", "workspace:read offline_access"),
         ("/scoped", "mcp mcp:write offline_access"),
     ] {
         let header = format!(r#"Bearer resource_metadata="{METADATA}", scope="{scopes}""#);

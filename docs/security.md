@@ -9,6 +9,7 @@ This page lists what the crate does against each attack on an MCP sign-in, and h
 | A stolen refresh token | Tokens rotate on every refresh. An old one coming back outside a 2-minute retry window revokes the whole grant |
 | A code sent to the wrong place | Callbacks must match a registered one exactly. Errors before the client and callback are trusted never redirect. Dangerous schemes, user names in URLs and `..` tricks are refused |
 | A token for another server | Each table set serves one MCP resource. Give different resources different table prefixes. Redirects carry `iss` (RFC 9207) |
+| A 401 challenge prompts clients to request privileged scopes | The challenge offers the route's required scopes or the first configured scope, plus `offline_access` |
 | An approval inherits broader scopes | A grant is reused only for the same scope set. Tokens carry the approved scopes |
 | Guest access across transports | Guest methods require one JSON-RPC 2.0 message in an `application/json` POST. The guard handles OPTIONS itself |
 | Two account IDs compare as one | String account keys compare byte for byte |
@@ -22,6 +23,8 @@ This page lists what the crate does against each attack on an MCP sign-in, and h
 | A database leak | Only SHA-256 digests of 256-bit random tokens are stored |
 | Tokens in logs | Debug output redacts credentials, including the `Location` header of every callback redirect, including denials and other errors |
 | A suspended user keeps access | Your `can_use` hook runs on every request; `revoke_all` ends every connection |
+| Revocation with an old or unrelated token | The endpoint requires the public client ID and a live token issued to that client before it revokes the grant |
+| A pending approval disappears during pruning | Unexpired pending approvals keep their client registrations |
 | A database outage logging everyone out | A token that can't be checked gets 503, not 401 |
 
 ## Reporting a vulnerability

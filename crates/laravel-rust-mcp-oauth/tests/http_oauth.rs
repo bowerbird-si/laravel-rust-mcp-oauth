@@ -245,8 +245,10 @@ async fn refresh(app: &Application, id: &str, token: &str, changes: &[(&str, &st
     app.post("/oauth/token").form(params).await
 }
 
-async fn revoke(app: &Application, token: &str) -> TestResponse {
-    app.post("/oauth/revoke").form([("token", token)]).await
+async fn revoke(app: &Application, client: &str, token: &str) -> TestResponse {
+    app.post("/oauth/revoke")
+        .form([("token", token), ("client_id", client)])
+        .await
 }
 
 fn oauth_error(response: &TestResponse, status: u16, error: &str) {
@@ -363,7 +365,7 @@ async fn cimd_and_dcr_complete_the_flow_and_revoke_the_grant(app: Application) {
             .json();
         assert_eq!(issued["scope"], pair["scope"]);
         assert_ne!(issued["refresh_token"], pair["refresh_token"]);
-        let receipt = revoke(&app, string(&issued, revoke_with)).await;
+        let receipt = revoke(&app, id, string(&issued, revoke_with)).await;
         assert_eq!(
             receipt
                 .assert_ok()
@@ -376,7 +378,7 @@ async fn cimd_and_dcr_complete_the_flow_and_revoke_the_grant(app: Application) {
             400,
             "invalid_grant",
         );
-        assert_eq!(revoke(&app, "mcp_at_unknown").await.assert_ok().text(), "{}");
+        assert_eq!(revoke(&app, id, "mcp_at_unknown").await.assert_ok().text(), "{}");
     }
     events
         .assert_dispatched_times::<GrantCreated>(2)
@@ -611,6 +613,75 @@ async fn a_different_registered_redirect_uri_spends_the_code(app: Application) {
 }
 
 #[laravel::test(app = application)]
+async fn revocation_requires_the_client_id(app: Application) {
+    let events = event::fake();
+    let code = code(&app, CIMD, CALLBACK, &[]).await;
+    let pair = exchange(&app, CIMD, &code, &[]).await.assert_ok().json();
+
+    let response = app
+        .post("/oauth/revoke")
+        .form([("token", string(&pair, "access_token"))])
+        .await;
+    oauth_error(&response, 400, "invalid_request");
+    refresh(&app, CIMD, string(&pair, "refresh_token"), &[])
+        .await
+        .assert_ok();
+    events.assert_not_dispatched::<GrantRevoked>();
+}
+
+#[laravel::test(app = application)]
+async fn revocation_ignores_expired_access_and_refresh_tokens(app: Application) {
+    let events = event::fake();
+    app.travel_to("2026-12-04T12:00:00Z".parse::<Timestamp>().unwrap());
+    let code = code(&app, CIMD, CALLBACK, &[]).await;
+    let pair = exchange(&app, CIMD, &code, &[]).await.assert_ok().json();
+    let store = laravel::resolve::<Store>().await.unwrap();
+    let access = string(&pair, "access_token");
+    let refresh_token = string(&pair, "refresh_token");
+    let digest = Digest::from_hex(secret::digest(access)).unwrap();
+    let token = store.find_access(&digest).await.unwrap().unwrap();
+
+    for (presented, expiry) in [
+        (access, token.access_expires_at),
+        (refresh_token, token.refresh_expires_at.unwrap()),
+    ] {
+        app.travel_to(expiry);
+        assert_eq!(revoke(&app, CIMD, presented).await.assert_ok().json(), json!({}));
+        assert!(store.find_active_grant(&token.grant_id).await.unwrap().is_some());
+        assert!(
+            store
+                .find_access(&digest)
+                .await
+                .unwrap()
+                .unwrap()
+                .revoked_at
+                .is_none()
+        );
+    }
+    events.assert_not_dispatched::<GrantRevoked>();
+}
+
+#[laravel::test(app = application)]
+async fn revocation_ignores_rotated_tokens_and_keeps_the_successor_usable(app: Application) {
+    let events = event::fake();
+    let code = code(&app, CIMD, CALLBACK, &[]).await;
+    let pair = exchange(&app, CIMD, &code, &[]).await.assert_ok().json();
+    let successor = refresh(&app, CIMD, string(&pair, "refresh_token"), &[])
+        .await
+        .assert_ok()
+        .json();
+
+    for name in ["access_token", "refresh_token"] {
+        let response = revoke(&app, CIMD, string(&pair, name)).await;
+        assert_eq!(response.assert_ok().json(), json!({}));
+    }
+    refresh(&app, CIMD, string(&successor, "refresh_token"), &[])
+        .await
+        .assert_ok();
+    events.assert_not_dispatched::<GrantRevoked>();
+}
+
+#[laravel::test(app = application)]
 async fn revocation_by_another_client_ignores_both_token_types(app: Application) {
     let owner = register(&app, "Example", &[CALLBACK]).await;
     let other = register(&app, "Other", &[CALLBACK]).await;
@@ -620,10 +691,7 @@ async fn revocation_by_another_client_ignores_both_token_types(app: Application)
     let refresh_token = string(&pair, "refresh_token");
 
     for token in [access, refresh_token] {
-        let response = app
-            .post("/oauth/revoke")
-            .form([("token", token), ("client_id", &other)])
-            .await;
+        let response = revoke(&app, &other, token).await;
         assert_eq!(response.assert_ok().json(), json!({}));
     }
     let store = laravel::resolve::<Store>().await.unwrap();
@@ -933,7 +1001,7 @@ async fn revocation_has_its_own_per_address_minute_limit() {
     let revocation = |address: [u8; 4]| {
         app.post("/oauth/revoke")
             .with_ip(std::net::Ipv4Addr::from(address))
-            .form([("token", "unknown")])
+            .form([("token", "unknown"), ("client_id", CIMD)])
     };
 
     let response = app
@@ -1013,11 +1081,7 @@ async fn machine_errors_use_oauth_json_and_storage_outages_use_503(app: Applicat
         400,
         "invalid_client_metadata",
     );
-    oauth_error(
-        &app.post("/oauth/revoke").form([("token", "")]).await,
-        400,
-        "invalid_request",
-    );
+    oauth_error(&revoke(&app, CIMD, "").await, 400, "invalid_request");
 
     let client = register(&app, "Example", &[CALLBACK]).await;
     laravel::db::default_connection()

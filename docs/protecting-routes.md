@@ -40,7 +40,7 @@ It allows the headers `authorization`, `content-type`, `mcp-protocol-version`, `
 `last-event-id`, with a 600-second preflight cache lifetime. Other `OPTIONS` requests receive 204 without
 CORS headers.
 
-The 401 challenge lists the route's required scopes or, when the route has none, the configured scopes. It always includes `offline_access` once. Set the description of the 401 with `MCP_OAUTH_UNAUTHORIZED_MESSAGE`.
+The 401 challenge lists the route's required scopes. When the route has none, it lists only the default scope, the first configured scope. It always includes `offline_access` once. Set the description of the 401 with `MCP_OAUTH_UNAUTHORIZED_MESSAGE`.
 
 ## The grant and the user in your tools
 

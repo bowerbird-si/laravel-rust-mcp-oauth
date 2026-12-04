@@ -13,7 +13,7 @@ The page shows the evidence for the selected callback and labels claims separate
 | **Unreviewed** | Nothing proves who it is | "Connect an app to Your App?", the name it calls itself, its host, and "only continue if you just added Your App to this app yourself" |
 | **A look-alike** | It isn't verified, and its name imitates a known client or a protected name, also with look-alike letters from other alphabets | "This app isn't Claude" and tells the person to cancel |
 
-The page also flags local callbacks for unreviewed and look-alike apps.
+The name check matches protected names as whole words after folding look-alike letters. It also checks the entire name with separators removed, so “Claude Helper” and “C-l-a-u-d-e” trigger the warning. The page also flags local callbacks for unreviewed and look-alike apps.
 
 The service name comes from `APP_NAME`.
 
