@@ -4,7 +4,9 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/laravel-rust-mcp-oauth/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/laravel-rust-mcp-oauth/actions/workflows/ci.yml) [![status: pre-release](https://img.shields.io/badge/status-pre--release-orange?style=flat)](#status-and-licence) [![docs](https://img.shields.io/badge/docs-guide-blue?style=flat&logo=readthedocs)](docs/index.md) [![MSRV 1.99](https://img.shields.io/badge/MSRV-1.99-blue?style=flat&logo=rust)](#compatibility) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue?style=flat)](LICENSE)
 <!-- /kit:badges -->
 
-OAuth 2.1 sign-in for MCP servers in Laravel for Rust: discovery, client registration (CIMD and DCR), an approval page, rotating tokens and route middleware.
+OAuth 2.1 sign-in for MCP servers in [Laravel for Rust](https://github.com/laravel/rust-framework), so people can connect your app to Claude, ChatGPT, Cursor, VS Code and other AI assistants with their normal account and one click, instead of pasting an API key.
+
+It gives your application the discovery documents assistants look for, client registration with Client ID Metadata Documents and dynamic registration, an approval page that uses your own sign-in, rotating tokens with replay detection, and `McpAuthenticate`, middleware that protects your MCP route. It works with Laravel's first-party MCP server, an `rmcp` service or your own handler.
 
 **Status:** in development, not released yet.
 
@@ -16,19 +18,78 @@ laravel-rust-mcp-oauth = { git = "https://github.com/bowerbird-si/laravel-rust-m
 ```
 
 ```rust
-//! Quick start: the README shows this program, and CI builds and runs it.
+//! Quick start: register the provider and protect an MCP route.
+//!
+//! CI compiles this program. It needs a database and a signed-in user to do anything, so it builds the
+//! application without serving it.
+
+use laravel::auth::{Authenticatable, RememberToken};
+use laravel::hash::PasswordHash;
+use laravel::http::Json;
+use laravel::model::{self, model};
+use laravel::time::Timestamp;
+use laravel::Application;
+use laravel_rust_mcp_oauth::{McpAuthenticate, McpGrant, McpOAuthServiceProvider, McpUser};
+use serde_json::{Value, json};
+
+/// The application's user, as Laravel for Rust generates it.
+#[model]
+#[derive(Authenticatable)]
+struct User {
+    id: i64,
+    name: String,
+    email: String,
+    email_verified_at: Option<Timestamp>,
+    #[serde(skip)]
+    password: PasswordHash,
+    #[serde(skip)]
+    remember_token: Option<RememberToken>,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+}
+
+/// A stand-in for your MCP server: it answers with who is connected.
+async fn mcp(user: McpUser<User>, grant: McpGrant) -> Json<Value> {
+    Json(json!({ "user": user.name, "app": grant.client_family() }))
+}
 
 fn main() {
-    println!("laravel-rust-mcp-oauth {}", laravel_rust_mcp_oauth::version());
+    let _app = Application::configure()
+        .with_providers(|providers| {
+            providers.add(
+                McpOAuthServiceProvider::<model::Users<User>>::new()
+                    .can_use(|user: User| async move { Ok(user.email_verified_at.is_some()) }),
+            );
+        })
+        .with_auth(|auth, _| {
+            auth.session::<model::Users<User>>();
+        })
+        .with_routing(|routes, _| {
+            routes.routes(|route| {
+                route
+                    .middleware(McpAuthenticate::<User>::new().allow_guest_methods(["server/discover"]))
+                    .group(|route| {
+                        route.post("/mcp", mcp);
+                    });
+            });
+        });
 }
 ```
 
 The same program is [`crates/laravel-rust-mcp-oauth/examples/quickstart.rs`](crates/laravel-rust-mcp-oauth/examples/quickstart.rs);
-CI builds and runs it.
+CI compiles it. It needs your database and a signed-in user to run. Then `laravel migrate` creates the tables, and an assistant pointed at `https://your-app.example/mcp` finds the sign-in on its own.
+
+## What happens when an assistant connects
+
+1. It calls your MCP route without a token and gets `401` with `WWW-Authenticate: Bearer resource_metadata="…"`.
+2. It reads the two discovery documents and registers, by metadata document or dynamic registration.
+3. It opens your approval page in the browser. The person logs in with your normal sign-in and clicks **Connect**.
+4. It exchanges the one-time code (PKCE S256) for an access token and a refresh token, and calls your MCP route with them.
+5. Every hour it refreshes. Each refresh rotates the pair; an old refresh token coming back revokes the connection.
 
 ## Installation and configuration
 
-See the [guide](docs/index.md).
+See the [guide](docs/index.md): [getting started](docs/getting-started.md), [protecting routes](docs/protecting-routes.md), [the approval page](docs/approval-page.md), [clients](docs/clients.md), [tokens and connections](docs/tokens-and-connections.md), [configuration](docs/configuration.md), [existing tables](docs/existing-tables.md), [testing](docs/testing.md) and [security](docs/security.md).
 
 ## Compatibility
 
@@ -51,7 +112,9 @@ sure, open an issue first.
 
 ## Credits
 
-Built for Laravel for Rust.
+- [`laravel/mcp`](https://github.com/laravel/mcp) and [Laravel Passport](https://github.com/laravel/passport) (both MIT): this crate follows the public flow of `Mcp::oauthRoutes()`. It differs in three ways: it needs no Passport, it supports Client ID Metadata Documents as the authorization server, and it uses opaque, hashed tokens instead of JWTs.
+- The [MCP authorization specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) and the RFCs it builds on.
+- Built for [Laravel for Rust](https://github.com/laravel/rust-framework).
 
 ## Status and licence
 

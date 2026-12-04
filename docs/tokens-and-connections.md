@@ -1,0 +1,74 @@
+# Tokens and connections
+
+Each approval creates a grant, and the grant's tokens rotate on every refresh until the person or your app revokes it.
+
+## Tokens
+
+- **Codes** live 5 minutes and work once. A second use revokes every token issued from that code, and any failed exchange (wrong verifier, wrong callback) spends the code too.
+- **Access tokens** live an hour (`MCP_OAUTH_ACCESS_TTL`).
+- **Refresh tokens** live 180 days from issue (`MCP_OAUTH_REFRESH_DAYS`) and are replaced on every use.
+
+Tokens look like `mcp_at_…` (access), `mcp_rt_…` (refresh) and `mcp_ac_…` (codes), so secret scanners can spot them. Change the prefix with `MCP_OAUTH_TOKEN_PREFIX`. The database stores only their SHA-256 digests.
+
+## Refresh rotation
+
+Every refresh returns a new pair and retires the old refresh token. If an old refresh token comes back:
+
+- **within 2 minutes** (`MCP_OAUTH_REFRESH_GRACE`), while its replacement is still unused, the crate assumes the client lost the answer and retries. It revokes the unused replacement and returns a fresh pair;
+- **otherwise** someone may have stolen it, so the whole grant is revoked and `RefreshTokenReplayed` fires. The person connects again.
+
+## Revocation
+
+`POST /oauth/revoke` with any of a grant's tokens revokes the whole grant, so an assistant that disconnects leaves nothing usable behind.
+
+## A connected-apps page
+
+```rust
+use laravel_rust_mcp_oauth::McpOAuth;
+
+pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<View> {
+    let connections = McpOAuth::connections(&user).await?;
+    Ok(view("settings.connections", data! { connections }))
+}
+
+pub async fn destroy(Authenticated(user): Authenticated<User>, Params(grant): Params<String>) -> laravel::Result<Redirect> {
+    McpOAuth::revoke(&grant, &user).await?; // only the user's own grants; false when not found
+    Ok(Redirect::route(index, ()))
+}
+```
+
+Each `Connection` has the grant ID, the app's name and family, whether it is verified, when it was created and when it was last used. Revoked grants stay in the list for `MCP_OAUTH_RETENTION_DAYS` (90).
+
+When a person changes their password, is suspended or deletes their account, end every connection:
+
+```rust
+McpOAuth::revoke_all(&user).await?;
+```
+
+## Events
+
+| Event | When |
+| --- | --- |
+| `GrantCreated { grant_id }` | A person approved a connection |
+| `GrantRevoked { grant_id, reason }` | A grant ended; `reason` is `User`, `Replay`, `Prune` or `Application` |
+| `RefreshTokenReplayed { grant_id, token_id }` | An old refresh token came back outside the grace window: worth a warning in your logs |
+
+They are framework events, so listen with `#[listener]`. They fire after the database transaction commits and carry IDs only, never tokens.
+
+There's also a hook for approvals:
+
+```rust
+McpOAuthServiceProvider::<model::Users<User>>::new()
+    .on_grant(|grant| async move { Ok(()) })
+```
+
+## Pruning
+
+`mcp-oauth:prune` runs daily. It removes:
+
+- expired codes and pending approvals;
+- tokens 30 days after they expire;
+- revoked grants after `MCP_OAUTH_RETENTION_DAYS`;
+- registered clients that never connected, after 30 days.
+
+Turn the schedule off with `MCP_OAUTH_SCHEDULE_PRUNE=false` when another application prunes the same tables.

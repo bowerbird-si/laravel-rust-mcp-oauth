@@ -26,6 +26,8 @@ pub struct TestingTokens {
     pub refresh: String,
     /// The grant that holds the connection.
     pub grant_id: String,
+    /// The OAuth `client_id` the tokens were issued to, for refresh and revoke requests.
+    pub client_id: String,
 }
 
 impl fmt::Debug for TestingTokens {
@@ -34,6 +36,7 @@ impl fmt::Debug for TestingTokens {
             .field("access", &"[redacted]")
             .field("refresh", &"[redacted]")
             .field("grant_id", &self.grant_id)
+            .field("client_id", &self.client_id)
             .finish()
     }
 }
@@ -104,6 +107,7 @@ impl McpOAuthTesting {
                 access: access.expose().to_owned(),
                 refresh: refresh.expose().to_owned(),
                 grant_id: grant.id,
+                client_id: client.client_id.clone(),
             })
         })
         .await

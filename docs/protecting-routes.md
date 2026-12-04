@@ -1,0 +1,92 @@
+# Protecting routes
+
+`McpAuthenticate` checks the bearer token on your MCP route and gives your tools the grant and the user who approved it.
+
+## The middleware
+
+```rust
+use laravel_rust_mcp_oauth::McpAuthenticate;
+
+McpAuthenticate::<User>::new()
+    .allow_guest_methods(["server/discover"]) // JSON-RPC methods that work without a token
+    .require_scopes(["mcp"])                   // every request needs these scopes
+    .allowed_origins(["https://inspector.example"]) // more browser origins besides APP_URL's
+```
+
+For each request it:
+
+1. lets `OPTIONS` through;
+2. refuses a request whose `Origin` header is present and isn't your `APP_URL`'s origin or an allowed one. Native clients send no `Origin` and pass. This stops DNS rebinding attacks;
+3. reads the JSON-RPC method, and lets guest methods through without a token. Your route still receives the original body;
+4. checks the bearer token, its grant and its user, and asks your `can_use` hook;
+5. checks the required scopes;
+6. puts the grant and the user in the request, and runs your route.
+
+It checks everything before your MCP server runs. An MCP server turns errors inside a tool into tool results, so a scope check inside a tool couldn't give the client the HTTP 403 it needs to ask for more access.
+
+## Its answers
+
+| Case | Status | `WWW-Authenticate` |
+| --- | --- | --- |
+| No token | 401 | `Bearer resource_metadata="…", scope="…"` |
+| Invalid, expired or revoked token, or a user `can_use` refuses | 401 | the same, with `error="invalid_token"` and a description |
+| A required scope is missing | 403 | `Bearer error="insufficient_scope", scope="<missing>", resource_metadata="…"` |
+| The database can't be read | 503 | none; `Retry-After: 5` |
+
+Every answer is JSON, `{"error": "...", "error_description": "..."}`, with `Cache-Control: no-store`. The 503 matters: a 401 during a database outage would make every assistant throw away its token and ask its user to sign in again.
+
+Set the description of the 401 with `MCP_OAUTH_UNAUTHORIZED_MESSAGE`.
+
+## The grant and the user in your tools
+
+`McpGrant` and `McpUser<U>` are extractors. They work in route handlers and in first-party MCP tools, where custom extractors are marked `#[extract]`:
+
+```rust
+use laravel_rust_mcp_oauth::{McpGrant, McpUser};
+
+#[mcp::tool(read_only)]
+pub async fn list_projects(#[extract] user: McpUser<User>, #[extract] grant: McpGrant) -> laravel::Result<Vec<Project>> {
+    // grant.id(), grant.client_id(), grant.client_family(), grant.scopes(), grant.can("mcp:write")
+    Project::for_owner(&user).await
+}
+```
+
+- `McpUser<U>` is the user the middleware already checked. It costs no extra query.
+- `grant.client_family()` names the assistant ("claude", "chatgpt", …) from evidence the client can't fake, unlike the `clientInfo` it sends in `initialize`. Use it for logs and rate limits.
+- On a route without `McpAuthenticate` both extractors fail with a 500 that names the middleware.
+
+### Tools for some scopes only
+
+First-party MCP's `when` hides a tool unless a condition holds. The condition can take the grant:
+
+```rust
+#[mcp::tool(when = can_write)]
+pub async fn save_project(#[extract] user: McpUser<User>, name: String) -> laravel::Result<String> { /* ... */ }
+
+async fn can_write(grant: McpGrant) -> laravel::Result<bool> {
+    Ok(grant.can("mcp:write"))
+}
+```
+
+A hidden tool answers a direct call with JSON-RPC `-32602`, not an HTTP 403. When a missing scope must make the client ask for more access, put it in `require_scopes` instead.
+
+### `Auth<User>`
+
+On Laravel for Rust 0.2 a package can't mark a request as authenticated, so `Auth<User>` doesn't see the MCP user yet. Use `McpUser<U>`. Once a framework release lets packages set the request user (laravel/rust-framework#340), `McpAuthenticate` will set it too.
+
+`McpTokens<U>` is also available as a request guard, for routes with no guest methods:
+
+```rust
+route.middleware(Authenticate::via::<McpTokens<User>>())
+```
+
+## Suspending users
+
+The `can_use` hook runs on every protected request, so a suspended user's assistants stop working at once:
+
+```rust
+McpOAuthServiceProvider::<model::Users<User>>::new()
+    .can_use(|user: User| async move { Ok(!user.suspended) })
+```
+
+Token and grant are read from the database's writer connection, so a revocation is seen at once even with read replicas. Your user provider may read from a replica; if suspension must take effect at once, read it from the writer in `can_use`.
