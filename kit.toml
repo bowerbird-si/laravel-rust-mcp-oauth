@@ -11,7 +11,7 @@ slug = "mcp-oauth"
 language = "rust"
 kind = "original"
 description = "OAuth 2.1 sign-in for MCP servers in Laravel for Rust: discovery, client registration (CIMD and DCR), an approval page, rotating tokens and route middleware."
-status = "pre-release"          # pre-release until the first release, then alpha | beta | stable
+status = "alpha"                     # pre-release until the first release, then alpha | beta | stable
 laravel = true
 maintenance = "active"          # active | maintenance | unmaintained
 security_sensitive = true
@@ -19,7 +19,7 @@ trust_line = false              # the maintainers' decision; shows the trust lin
 used_in_bowerbird = false       # true only when Bowerbird runs it
 
 [readme]
-listed = false                  # true once the package's listing on oss.bowerbird.si is approved; the site lists only packages with true
+listed = true                   # true once the package's listing on oss.bowerbird.si is approved; the site lists only packages with true
 scorecard_badge = false         # true once an OpenSSF Scorecard report is published
 
 [ci]

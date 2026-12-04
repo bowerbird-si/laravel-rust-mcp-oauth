@@ -12,7 +12,7 @@ This page adds the crate to a Laravel for Rust application and connects an AI as
 
 ```toml
 [dependencies]
-laravel-rust-mcp-oauth = { git = "https://github.com/bowerbird-si/laravel-rust-mcp-oauth" }
+laravel-rust-mcp-oauth = "0.1"
 ```
 
 Register the service provider with your user provider, the same one your session guard uses:

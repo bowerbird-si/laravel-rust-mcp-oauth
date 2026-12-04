@@ -1,20 +1,20 @@
 # laravel-rust-mcp-oauth
 
 <!-- kit:badges -->
-[![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/laravel-rust-mcp-oauth/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/laravel-rust-mcp-oauth/actions/workflows/ci.yml) [![status: pre-release](https://img.shields.io/badge/status-pre--release-orange?style=flat)](#status-and-licence) [![docs](https://img.shields.io/badge/docs-guide-blue?style=flat&logo=readthedocs)](docs/index.md) [![MSRV 1.99](https://img.shields.io/badge/MSRV-1.99-blue?style=flat&logo=rust)](#compatibility) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue?style=flat)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/laravel-rust-mcp-oauth/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/laravel-rust-mcp-oauth/actions/workflows/ci.yml) [![status: alpha](https://img.shields.io/badge/status-alpha-orange?style=flat)](#status-and-licence) [![crates.io](https://img.shields.io/crates/v/laravel-rust-mcp-oauth?style=flat&logo=rust&label=crates.io)](https://crates.io/crates/laravel-rust-mcp-oauth) [![docs.rs](https://img.shields.io/docsrs/laravel-rust-mcp-oauth?style=flat&logo=docsdotrs&label=docs.rs)](https://docs.rs/laravel-rust-mcp-oauth) [![MSRV 1.99](https://img.shields.io/badge/MSRV-1.99-blue?style=flat&logo=rust)](#compatibility) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue?style=flat)](LICENSE)
 <!-- /kit:badges -->
 
 OAuth 2.1 sign-in for MCP servers in [Laravel for Rust](https://github.com/laravel/rust-framework), so people can connect your app to Claude, ChatGPT, Cursor, VS Code and other AI assistants with their normal account and one click, instead of pasting an API key.
 
 It gives your application the discovery documents assistants look for, client registration with Client ID Metadata Documents and dynamic registration, an approval page that uses your own sign-in, rotating tokens with replay detection, and `McpAuthenticate`, middleware that protects your MCP route. It works today with any route handler, including an `rmcp` service. The middleware is designed for [Laravel's first-party MCP server](https://github.com/laravel/rust-framework/pull/321), which is unreleased, and compatibility is still unverified.
 
-**Status:** in development, not released yet.
+**Status:** alpha. The API may change in a minor release while the version is 0.x; see the [changelog](CHANGELOG.md).
 
 ## Quick start
 
 ```toml
 [dependencies]
-laravel-rust-mcp-oauth = { git = "https://github.com/bowerbird-si/laravel-rust-mcp-oauth" }
+laravel-rust-mcp-oauth = "0.1"
 ```
 
 ```rust
