@@ -1,30 +1,30 @@
 # laravel-rust-mcp-oauth
 
-OAuth 2.1 sign-in for MCP servers in Laravel for Rust, so people can connect your app to Claude, ChatGPT, Cursor, VS Code and other AI assistants.
+OAuth 2.1 sign-in for MCP servers in Laravel for Rust, so users can connect AI assistants with their normal account instead of copying API keys.
 
-When someone adds your MCP server to their assistant, the assistant finds your sign-in page by itself. The person logs in with their normal account, approves the connection, and the assistant gets a token for your MCP route. No API keys to copy.
+When someone adds your MCP server to Claude, ChatGPT, Cursor, VS Code or another assistant, the assistant discovers your endpoints automatically, signs the user in through your app and receives rotating, hashed bearer tokens. It works today with any route handler, including an `rmcp` service. The middleware is designed for [Laravel's first-party MCP server](https://github.com/laravel/rust-framework/pull/321), which is unreleased, and compatibility is still unverified.
 
-The crate gives your application:
+## Start
 
-- the discovery documents assistants look for (RFC 9728 and RFC 8414);
-- client registration with Client ID Metadata Documents and dynamic registration;
-- an approval page that uses your app's own sign-in, which you can restyle;
-- tokens that rotate on every refresh and are revoked when one is reused;
-- `McpAuthenticate`, middleware for your MCP route, and the `McpGrant` and `McpUser` extractors;
-- a connections API for a "connected apps" page, events, commands and test helpers.
+- [Getting started](getting-started.md) — install the crate, pick your database feature, register the provider and connect a first assistant.
+- [Protecting routes](protecting-routes.md) — guard `/mcp` with `McpAuthenticate`, read `McpGrant` and `McpUser`, allow guest methods and enforce route scopes.
 
-It works today with any route handler, including an `rmcp` service. The middleware is designed for [Laravel's first-party MCP server](https://github.com/laravel/rust-framework/pull/321), which is unreleased, and compatibility is still unverified.
+## Integration
 
-| If you want to… | Read |
-| --- | --- |
-| Install the crate and connect your first assistant | [Getting started](getting-started.md) |
-| Protect your MCP route and use the grant in tools | [Protecting routes](protecting-routes.md) |
-| Change the approval page | [The approval page](approval-page.md) |
-| Understand which assistants can connect, and how | [Clients](clients.md) |
-| Show connections, revoke access, react to events | [Tokens and connections](tokens-and-connections.md) |
-| See every setting | [Configuration](configuration.md) |
-| Keep tables you already have | [Existing tables](existing-tables.md) |
-| Test your app | [Testing](testing.md) |
-| Know what the crate protects against | [Security](security.md) |
+- [The approval page](approval-page.md) — customize user display, scope labels, known clients and the MiniJinja views.
+- [Clients](clients.md) — how Client ID Metadata Documents (CIMD), dynamic registration (DCR) and lookalike checks work.
+- [Tokens and connections](tokens-and-connections.md) — list and revoke connections with `McpOAuth`, react to events and prune expired records.
+- [Testing](testing.md) — issue database-backed test tokens, stub metadata documents and verify replay revocation.
+
+## Operations and reference
+
+- [Configuration](configuration.md) — every `MCP_OAUTH_*` environment variable, lifetime, rate limit and `APP_URL` rule.
+- [Existing tables](existing-tables.md) — share an existing schema, disable package migrations and align integer user IDs or prefixes.
+- [Security](security.md) — threat model, SSRF pinning, PKCE S256, token hashing and replay detection guarantees.
+
+## Recipes and help
+
+- [Cookbook](cookbook.md) — complete, compiled Rust recipes for protected routes, scopes, approval branding, connections UI and clock-driven tests.
+- [Troubleshooting](troubleshooting.md) — diagnose `APP_URL` startup failures, `401`/`403`/`503` responses, guest extractor errors and refresh replay.
 
 Community package, not affiliated with Laravel.

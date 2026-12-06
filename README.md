@@ -100,7 +100,7 @@ See the [guide](docs/index.md): [getting started](docs/getting-started.md), [pro
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-182 tests · 10 fuzz targets (counted by `kit readme`)
+185 tests · 10 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 ## Contributing
