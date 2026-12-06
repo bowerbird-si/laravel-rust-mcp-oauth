@@ -84,8 +84,12 @@ To check from the command line, use the MCP Inspector:
 npx @modelcontextprotocol/inspector
 ```
 
+To verify protected routes in automated tests without running the browser flow, issue a token with `McpOAuth::testing().token_for(&user).await?`; see [Testing](testing.md).
+
 ## Next
 
 - [Protecting routes](protecting-routes.md): scopes, guest methods and using the grant in tools.
 - [The approval page](approval-page.md): your own design, names and wording.
 - [Configuration](configuration.md): every setting.
+- [Cookbook](cookbook.md): complete recipes for scoped tools, branded approval views and token management.
+- [Troubleshooting](troubleshooting.md): startup checks, `401`/`403`/`503` responses and metadata rejections.
