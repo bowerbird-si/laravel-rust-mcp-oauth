@@ -6,6 +6,13 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** Prepare for Laravel for Rust 0.3 by using the unified database row and transaction
+  types (laravel/rust-framework#956 and laravel/rust-framework#960). The bundled migrations keep the
+  same schema. The prep branch targets framework commit
+  `73866f4691b22aa61cc416da8e9a5d6c9fc8a580` and needs a local Cargo override until 0.3 is published.
+
 ## [0.1.0] - 2026-12-05
 
 First release. Requires `laravel-rust` 0.2 and Rust 1.99. The `postgres` feature is on by default; MySQL and SQLite applications use `default-features = false` with `mysql` or `sqlite` (laravel/rust-framework#419).

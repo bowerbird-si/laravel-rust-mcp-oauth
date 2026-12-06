@@ -50,7 +50,7 @@ impl Backend {
             Self::Postgres => {
                 reader
                     .query_pairs_mut()
-                    .append_pair("options[search_path]", "pg_catalog");
+                    .append_pair("options", "-c search_path=pg_catalog");
             }
             #[cfg(feature = "mysql")]
             Self::Mysql => reader.set_path("/"),

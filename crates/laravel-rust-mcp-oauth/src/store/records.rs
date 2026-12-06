@@ -1,7 +1,7 @@
 use std::fmt;
 
 use jiff::Timestamp;
-use laravel::db::{AnyRow, FromRow};
+use laravel::db::{FromRow, Row};
 
 use crate::error::{Error, Result};
 
@@ -253,7 +253,7 @@ pub struct Pruned {
 }
 
 impl FromRow for Grant {
-    fn from_row(row: &AnyRow) -> laravel::Result<Self> {
+    fn from_row(row: &Row) -> laravel::Result<Self> {
         Ok(Self {
             id: row.try_get("id")?,
             client_id: row.try_get("mcp_oauth_client_id")?,
@@ -270,7 +270,7 @@ impl FromRow for Grant {
 }
 
 impl FromRow for Pending {
-    fn from_row(row: &AnyRow) -> laravel::Result<Self> {
+    fn from_row(row: &Row) -> laravel::Result<Self> {
         Ok(Self {
             id: row.try_get("id")?,
             client_id: row.try_get("mcp_oauth_client_id")?,
@@ -282,7 +282,7 @@ impl FromRow for Pending {
 }
 
 impl FromRow for Code {
-    fn from_row(row: &AnyRow) -> laravel::Result<Self> {
+    fn from_row(row: &Row) -> laravel::Result<Self> {
         Ok(Self {
             id: row.try_get("id")?,
             grant_id: row.try_get("mcp_grant_id")?,

@@ -1,8 +1,8 @@
-use laravel::db::{AnyTransaction, Driver};
+use laravel::db::{Driver, Transaction};
 
 use crate::config::migration_table as table_name;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let grants = table_name("grants")?;
     let hash_index = table_name("code_hash_unique")?;
     let grant_foreign = table_name("code_grant_fk")?;
