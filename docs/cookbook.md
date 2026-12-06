@@ -160,7 +160,7 @@ let provider = McpOAuthServiceProvider::<Users>::new().with_integer_user_ids();
 
 Set matching environment variables:
 
-```env
+```dotenv
 MCP_OAUTH_MIGRATIONS=false
 MCP_OAUTH_SCHEDULE_PRUNE=false
 MCP_OAUTH_TABLE_PREFIX=mcp_
