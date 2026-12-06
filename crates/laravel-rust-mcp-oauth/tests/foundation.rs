@@ -200,8 +200,7 @@ async fn migrations_and_scheduling_can_be_disabled_independently_of_commands() {
 
 #[test]
 fn config_reads_defaults_and_overrides_and_rejects_invalid_values() {
-    let mut env = Env::default();
-    let settings = McpOAuthConfig::from_env(&env);
+    let settings = McpOAuthConfig::from_env(&Env::default());
     assert_eq!(settings.resource_path, "/mcp");
     assert_eq!(settings.route_prefix, "/oauth");
     assert_eq!(settings.scopes, ["mcp"]);
@@ -215,10 +214,10 @@ fn config_reads_defaults_and_overrides_and_rejects_invalid_values() {
     );
     assert!(!settings.unauthorized_message.is_empty());
 
-    env.set(vec![
-        ("MCP_OAUTH_SCOPES".into(), "mcp  read write".into()),
-        ("MCP_OAUTH_RETENTION_DAYS".into(), "50".into()),
-        ("APP_URL".into(), "https://app.example".into()),
+    let env = Env::from_iter([
+        ("MCP_OAUTH_SCOPES", "mcp  read write"),
+        ("MCP_OAUTH_RETENTION_DAYS", "50"),
+        ("APP_URL", "https://app.example"),
     ]);
     let mut settings = McpOAuthConfig::from_env(&env);
     let mut app = App::from_env(&env);

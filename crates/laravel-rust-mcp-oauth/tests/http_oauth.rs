@@ -1000,6 +1000,7 @@ async fn rate_limits_run_before_fetch_and_allow_separate_accounts() {
 #[tokio::test]
 async fn revocation_has_its_own_per_address_minute_limit() {
     let app = builder().with_env("MCP_OAUTH_TOKENS_PER_MINUTE", "1").create();
+    app.travel_to("2026-12-04T12:00:00Z".parse::<Timestamp>().unwrap());
     let first = [198, 51, 100, 1];
     let other = [198, 51, 100, 2];
     let revocation = |address: [u8; 4]| {
@@ -1016,11 +1017,23 @@ async fn revocation_has_its_own_per_address_minute_limit() {
     oauth_error(&response, 401, "invalid_client");
     revocation(first).await.assert_ok();
     oauth_error(
-        revocation(first).await.assert_header_present("retry-after"),
+        revocation(first).await.assert_header("retry-after", "60"),
         429,
         "temporarily_unavailable",
     );
     revocation(other).await.assert_ok();
+
+    // Round up the remaining 2.5 seconds and never send a zero-second delay.
+    for (time, seconds) in [
+        ("2026-12-04T12:00:57.5Z", "3"),
+        ("2026-12-04T12:00:59.9995Z", "1"),
+    ] {
+        app.travel_to(time.parse::<Timestamp>().unwrap());
+        revocation(first)
+            .await
+            .assert_status(429)
+            .assert_header("retry-after", seconds);
+    }
 }
 
 #[laravel::test(app = application)]

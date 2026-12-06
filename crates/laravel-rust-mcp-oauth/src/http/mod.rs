@@ -6,7 +6,7 @@ mod machine;
 pub(crate) use authorize::PageSettings;
 pub use authorize::{AppDisplay, AppVerdict, ApprovalView, ScopeLine, UserDisplay};
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use jiff::{SignedDuration, Timestamp};
 use laravel::{
@@ -139,9 +139,9 @@ async fn limit(action: &str, key: impl std::fmt::Display, maximum: u32, hourly: 
     };
     let result = rate_limit::attempt(&format!("mcp-oauth:{action}:{key}"), limit).await?;
     if let Err(over) = result {
-        let mut failure = Failure::limited(1);
-        failure.retry_after = over.headers().get(header::RETRY_AFTER).cloned();
-        return Err(failure);
+        let wait = Duration::from(over.retry_after());
+        let seconds = wait.as_millis().div_ceil(1_000).clamp(1, u128::from(u32::MAX));
+        return Err(Failure::limited(seconds as u32));
     }
     Ok(())
 }
