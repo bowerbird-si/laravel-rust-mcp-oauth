@@ -103,6 +103,9 @@ See the [guide](docs/index.md): [getting started](docs/getting-started.md), [pro
 185 tests · 10 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
+<!-- kit:related -->
+<!-- /kit:related -->
+
 ## Contributing
 
 Issues and pull requests are welcome, of any size: bug reports, failing test cases, docs fixes, new

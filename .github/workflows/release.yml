@@ -8,6 +8,10 @@ on:
         description: Stable version in X.Y.Z form
         required: true
         type: string
+      crate:
+        description: Crate name for independent workspaces
+        required: false
+        type: string
       recover:
         description: Finish an existing tagged release whose packages are already published.
         type: boolean
@@ -17,8 +21,9 @@ permissions:
   contents: read
 
 env:
-  KIT_SHA: 1f7f588764c914e6abf4422ffcd0aca848cf0b9d # kit-v0.2.6
+  KIT_SHA: 58d5ddf4e363465e2fab70f4f7cf2a3f63d8c8e8 # kit-v0.3.3
   VERSION: ${{ inputs.version }}
+  RELEASE_CRATE: ${{ inputs.crate }}
 
 concurrency:
   group: release
@@ -59,7 +64,7 @@ jobs:
       - name: Verify the release
         id: verify
         run: |
-          python3 -I kit/bin/kit --root package release verify --version "$VERSION" \
+          python3 -I kit/bin/kit --root package release verify --version "$VERSION" --crate "$RELEASE_CRATE" \
             --artifacts "$RUNNER_TEMP/release-artifacts"
       - name: Upload the verified artifacts
         id: artifact
@@ -107,7 +112,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 -I kit/bin/kit --root package release publish --version "$VERSION" --stage prepare-tag \
+          python3 -I kit/bin/kit --root package release publish --version "$VERSION" --crate "$RELEASE_CRATE" --stage prepare-tag \
             --commit "$VERIFIED_COMMIT" --digest "$VERIFIED_DIGEST" --artifacts "$RUNNER_TEMP/release-artifacts" \
             --receipt "$RUNNER_TEMP/receipt.json"
       - name: Upload the tag receipt
@@ -125,7 +130,7 @@ jobs:
           RECEIPT_ARTIFACT: ${{ steps.receipt.outputs.artifact-id }}
           RECEIPT_DIGEST: ${{ steps.receipt.outputs.artifact-digest }}
         run: |
-          python3 -I kit/bin/kit --root package release publish --version "$VERSION" --stage tag --commit "$VERIFIED_COMMIT"
+          python3 -I kit/bin/kit --root package release publish --version "$VERSION" --crate "$RELEASE_CRATE" --stage tag --commit "$VERIFIED_COMMIT"
 
   upload:
     if: inputs.recover == false
@@ -158,7 +163,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 -I kit/bin/kit release publish --version "$VERSION" --stage registry-check \
+          python3 -I kit/bin/kit release publish --version "$VERSION" --crate "$RELEASE_CRATE" --stage registry-check \
             --commit "$VERIFIED_COMMIT" --digest "$VERIFIED_DIGEST" --artifacts "$RUNNER_TEMP/release-artifacts" \
             --receipt "$RUNNER_TEMP/tag-receipt/receipt.json"
       - name: Request a short-lived crates.io token
@@ -171,7 +176,7 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           KIT_GITHUB_READ_TOKEN: ${{ github.token }}
         run: |
-          python3 -I kit/bin/kit release publish --version "$VERSION" --stage registry \
+          python3 -I kit/bin/kit release publish --version "$VERSION" --crate "$RELEASE_CRATE" --stage registry \
             --commit "$VERIFIED_COMMIT" --digest "$VERIFIED_DIGEST" --artifacts "$RUNNER_TEMP/release-artifacts" \
             --receipt "$RUNNER_TEMP/tag-receipt/receipt.json"
 
@@ -213,7 +218,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           KIT_GITHUB_READ_TOKEN: ${{ github.token }}
-        run: python3 -I kit/bin/kit --root package release recover --version "$VERSION"
+        run: python3 -I kit/bin/kit --root package release recover --version "$VERSION" --crate "$RELEASE_CRATE"
 
   finalize:
     needs: [verify, tag, upload, recover]
@@ -262,7 +267,7 @@ jobs:
         run: |
           mode=()
           if [[ "$RECOVER" == true ]]; then mode+=(--recover); fi
-          python3 -I kit/bin/kit --root package release publish "${mode[@]}" --version "$VERSION" --stage artifacts \
+          python3 -I kit/bin/kit --root package release publish "${mode[@]}" --version "$VERSION" --crate "$RELEASE_CRATE" --stage artifacts \
             --commit "$VERIFIED_COMMIT" --digest "$VERIFIED_DIGEST" --artifacts "$RUNNER_TEMP/release-artifacts"
       - name: Attest the release artifacts
         if: inputs.recover == false
@@ -283,5 +288,5 @@ jobs:
         run: |
           mode=()
           if [[ "$RECOVER" == true ]]; then mode+=(--recover); fi
-          python3 -I kit/bin/kit --root package release publish "${mode[@]}" --version "$VERSION" \
+          python3 -I kit/bin/kit --root package release publish "${mode[@]}" --version "$VERSION" --crate "$RELEASE_CRATE" \
             --commit "$VERIFIED_COMMIT" --digest "$VERIFIED_DIGEST" --artifacts "$RUNNER_TEMP/release-artifacts"
