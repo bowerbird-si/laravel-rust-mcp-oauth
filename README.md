@@ -94,9 +94,9 @@ See the [guide](docs/index.md): [getting started](docs/getting-started.md), [pro
 ## Compatibility
 
 <!-- kit:compatibility -->
-| Crate | Framework | MSRV |
-| --- | --- | --- |
-| `laravel-rust-mcp-oauth` | `laravel-rust` 0.2 | 1.99 |
+| Crate | Framework | Lowest supported | Latest tested | MSRV |
+| --- | --- | --- | --- | --- |
+| `laravel-rust-mcp-oauth` | `laravel-rust` 0.2 | 0.2.0 | 0.2.0 | 1.99 |
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->

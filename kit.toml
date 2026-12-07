@@ -2,8 +2,8 @@
 # `kit upgrade` updates [kit]; the rest is yours. Reference: the kit's README.
 
 [kit]
-version = "0.3.3"
-commit = "58d5ddf4e363465e2fab70f4f7cf2a3f63d8c8e8"
+version = "0.3.6"
+commit = "046431d9881ecb6df5c1f49927120ac78da2af93"
 
 [package]
 name = "laravel-rust-mcp-oauth"
