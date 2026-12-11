@@ -4,7 +4,7 @@ use laravel::db::{self, AssertSqlSafe, Builder, Decode, Driver, FromRow, Row};
 
 use super::{Client, Code, Grant, Pending, Token};
 
-pub(super) trait StoredRecord: FromRow {
+pub(crate) trait StoredRecord: FromRow {
     const COLUMNS: &'static [&'static str];
 }
 
@@ -81,7 +81,7 @@ const BYTES: &str = "__oauth_text_bytes_";
 
 // The framework's scalar and tuple FromRow implementations require an exact column
 // count. Decode the original positions explicitly when there are validation columns.
-pub(super) trait Projected: Sized {
+pub(crate) trait Projected: Sized {
     fn decode(row: &Row) -> laravel::Result<Self>;
 }
 
@@ -125,7 +125,7 @@ impl<T: Projected> FromRow for Checked<T> {
     }
 }
 
-pub(super) trait StoredQuery {
+pub(crate) trait StoredQuery {
     async fn first_record<T: StoredRecord>(&self) -> laravel::Result<Option<T>>;
     async fn get_records<T: StoredRecord>(&self) -> laravel::Result<Vec<T>>;
     async fn first_checked<T: Projected>(&self, columns: &[&'static str]) -> laravel::Result<Option<T>>;

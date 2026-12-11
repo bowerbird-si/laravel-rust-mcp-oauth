@@ -9,6 +9,7 @@ use crate::config::McpOAuthConfig;
 use crate::facade::account_key;
 use crate::guard::framework_error;
 use crate::protocol::secret::{self, TokenKind};
+use crate::store::read::StoredQuery;
 use crate::store::{Authorization, Client, ClientMetadata, Digest, Grant, Store, TokenPair};
 
 /// Fixture helpers returned by [`McpOAuth::testing`](crate::facade::McpOAuth::testing).
@@ -208,7 +209,7 @@ impl McpOAuthTesting {
         let grant = db::table(format!("{}grants", config.table_prefix))
             .use_write_connection()
             .filter(db::col("id").eq(grant_id))
-            .first::<Grant>()
+            .first_record::<Grant>()
             .await?;
         if grant.is_some_and(|grant| grant.revoked_at.is_some()) {
             Ok(())

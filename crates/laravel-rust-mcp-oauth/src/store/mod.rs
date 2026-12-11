@@ -1,6 +1,6 @@
 //! Writer-backed OAuth persistence and transactional credential claims.
 
-mod read;
+pub(crate) mod read;
 mod records;
 
 use read::{Projected, Scalar, StoredQuery};
