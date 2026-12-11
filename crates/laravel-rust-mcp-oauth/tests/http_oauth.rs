@@ -849,7 +849,8 @@ async fn approval_uses_the_selected_callback_and_applies_csrf_and_security_heade
         .header("sec-fetch-site", "cross-site")
         .form([("decision", "approve")])
         .await
-        .assert_status(419);
+        .assert_status(403)
+        .assert_header("x-csrf-error", "token-mismatch");
     app.get(&verified)
         .acting_as(&User("blocked"))
         .await

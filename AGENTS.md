@@ -2,7 +2,7 @@
 
 OAuth 2.1 sign-in for MCP servers in Laravel for Rust: discovery, client registration (CIMD and DCR), an approval page, rotating tokens and route middleware.
 
-This package follows the bowerbird-si [package standards](https://github.com/bowerbird-si/package-kit/blob/046431d9881ecb6df5c1f49927120ac78da2af93/STANDARDS.md)
+This package follows the bowerbird-si [package standards](https://github.com/bowerbird-si/package-kit/blob/23086d6ac61598f9590b1d93d0cfd0ee86e18a1d/STANDARDS.md)
 at the kit commit pinned in `kit.toml`. The skills in `.agents/skills/` teach the workflows; read the
 matching one before you start:
 

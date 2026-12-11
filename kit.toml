@@ -2,8 +2,8 @@
 # `kit upgrade` updates [kit]; the rest is yours. Reference: the kit's README.
 
 [kit]
-version = "0.3.6"
-commit = "046431d9881ecb6df5c1f49927120ac78da2af93"
+version = "0.3.19"
+commit = "23086d6ac61598f9590b1d93d0cfd0ee86e18a1d"
 
 [package]
 name = "laravel-rust-mcp-oauth"
@@ -31,4 +31,4 @@ TEST_POSTGRES_URL = "{postgres_url}"
 TEST_MYSQL_URL = "{mysql_url}"
 
 [ci.skip]
-features = "Laravel for Rust 0.2 doesn't compile its database layer without a driver (laravel/rust-framework#419), so the crate can't build with no default features until that is fixed."
+features = "Laravel for Rust 0.3 doesn't compile its database layer without a driver (laravel/rust-framework#419), so the crate can't build with no default features until that is fixed."

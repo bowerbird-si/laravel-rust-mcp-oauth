@@ -75,7 +75,8 @@ The crate ships two MiniJinja views: `mcp-oauth::approve` and `mcp-oauth::proble
 
 `problem` gets `error_description`. It shows when the request can't be trusted enough to send the person back to the app, such as an unknown client or a callback that was never registered or has since been removed.
 
-The page is sent with `Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options: DENY`, `Cache-Control: private, no-store` and `Referrer-Policy: same-origin`, so it can't be framed or cached. Keep the form's `_token` field: the framework's CSRF check protects it.
+The page is sent with `Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options: DENY`, `Cache-Control: private, no-store` and `Referrer-Policy: same-origin`, so it can't be framed or cached. Keep the form's `_token` field for the framework's CSRF check. Laravel for Rust 0.3 reports a token
+mismatch as `403 Forbidden` with `X-CSRF-Error: token-mismatch`.
 
 ## The decision
 

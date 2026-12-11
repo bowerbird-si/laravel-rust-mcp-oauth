@@ -14,7 +14,7 @@ It gives your application the discovery documents assistants look for, client re
 
 ```toml
 [dependencies]
-laravel-rust-mcp-oauth = "0.1"
+laravel-rust-mcp-oauth = "0.2"
 ```
 
 ```rust
@@ -96,7 +96,7 @@ See the [guide](docs/index.md): [getting started](docs/getting-started.md), [pro
 <!-- kit:compatibility -->
 | Crate | Framework | Lowest supported | Latest tested | MSRV |
 | --- | --- | --- | --- | --- |
-| `laravel-rust-mcp-oauth` | `laravel-rust` 0.2 | 0.2.0 | 0.2.0 | 1.99 |
+| `laravel-rust-mcp-oauth` | `laravel-rust` 0.3 | 0.3.0 | 0.3.0 | 1.99 |
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->

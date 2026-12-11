@@ -1,8 +1,8 @@
-use laravel::db::{AnyTransaction, Driver};
+use laravel::db::{Driver, Transaction};
 
 use crate::config::migration_table as table_name;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let client_id_unique = table_name("oauth_client_id_unique")?;
     let collation = match tx.driver() {
         Driver::MySql => Some("utf8mb4_0900_bin"),

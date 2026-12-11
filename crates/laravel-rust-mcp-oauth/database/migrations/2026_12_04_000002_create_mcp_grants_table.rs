@@ -1,8 +1,8 @@
-use laravel::db::{AnyTransaction, Driver};
+use laravel::db::{Driver, Transaction};
 
 use crate::config::migration_table as table_name;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let oauth_clients = table_name("oauth_clients")?;
     let client_foreign = table_name("grant_client_fk")?;
     let user_revoked = table_name("grant_user_revoked_idx")?;

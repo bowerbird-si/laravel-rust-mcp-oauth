@@ -203,7 +203,8 @@ async fn approve_in_browser(server: &McpServer, authorize_url: &str) -> String {
         .send()
         .await
         .unwrap();
-    assert_eq!(without_csrf.status(), StatusCode::from_u16(419).unwrap());
+    assert_eq!(without_csrf.status(), StatusCode::FORBIDDEN);
+    assert_eq!(without_csrf.headers()["x-csrf-error"], "token-mismatch");
 
     let approved = server
         .browser

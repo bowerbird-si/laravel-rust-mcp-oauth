@@ -1,6 +1,6 @@
 tagline = "OAuth 2.1 sign-in for MCP servers in Laravel for Rust"
 lead = "Connect your Laravel for Rust application to Claude, ChatGPT, Cursor, VS Code and other AI assistants with your normal sign-in instead of API keys. Provides RFC 9728 and RFC 8414 discovery, CIMD and dynamic registration, an approval page, rotating hashed tokens and route middleware."
-install = "cargo add laravel-rust-mcp-oauth"
+install = "cargo add laravel-rust-mcp-oauth@0.2"
 
 [[feature]]
 title = "Automatic assistant discovery"

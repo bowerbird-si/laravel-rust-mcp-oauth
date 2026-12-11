@@ -77,7 +77,7 @@ A hidden tool answers a direct call with JSON-RPC `-32602`, not an HTTP 403. Whe
 
 ### `Auth<User>`
 
-On Laravel for Rust 0.2 a package can't mark a request as authenticated, so `Auth<User>` doesn't see the MCP user yet. Use `McpUser<U>`. Once a framework release lets packages set the request user (laravel/rust-framework#340), `McpAuthenticate` will set it too.
+`McpAuthenticate` makes the authenticated user available through `McpUser<U>`, not `Auth<User>`. Use `McpUser<U>` in handlers protected by this middleware.
 
 `McpTokens<U>` is also available as a request guard for routes with no guest methods. A token store outage returns HTTP 503 with `Retry-After: 5`.
 

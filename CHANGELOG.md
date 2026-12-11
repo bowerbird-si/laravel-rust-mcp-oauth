@@ -6,6 +6,45 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
+Requires `laravel-rust` 0.3 (was 0.2).
+
+### Changed
+
+- **Breaking:** requires `laravel-rust` 0.3 (was 0.2). Migrations use the new transaction type and storage uses the new row type. The table schema is unchanged.
+- The framework now reports approval-form CSRF token mismatches as `403 Forbidden` with
+  `X-CSRF-Error: token-mismatch` (previously `419`).
+
+### Fixed
+
+- Round the remaining rate-limit delay up to whole seconds and return at least one second in `Retry-After`.
+
+### Migration from 0.1
+
+Update both dependencies in `Cargo.toml`. Keep any existing feature flags.
+
+Before
+
+```toml
+[dependencies]
+laravel-rust = "0.2"
+laravel-rust-mcp-oauth = "0.1"
+```
+
+After
+
+```toml
+[dependencies]
+laravel-rust = "0.3"
+laravel-rust-mcp-oauth = "0.2"
+```
+
+If you copied the package migrations into your application, change their signatures from
+`laravel::db::AnyTransaction<'_>` to `laravel::db::Transaction<'_>`. Change any custom
+`FromRow` implementations from `&laravel::db::AnyRow` to `&laravel::db::Row`.
+Existing databases do not need a schema migration.
+
 ## [0.1.0] - 2026-12-05
 
 First release. Requires `laravel-rust` 0.2 and Rust 1.99. The `postgres` feature is on by default; MySQL and SQLite applications use `default-features = false` with `mysql` or `sqlite` (laravel/rust-framework#419).

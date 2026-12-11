@@ -148,7 +148,7 @@ app.post("/oauth/token")
 McpOAuth::testing().assert_revoked(&tokens.grant_id).await?;
 ```
 
-To use SQLite in your application test suite when production runs PostgreSQL, keep the default `postgres` feature for production and add `laravel-rust = { version = "0.2", features = ["database-sqlite"] }` under `[dev-dependencies]` (or switch crate features with `default-features = false, features = ["sqlite"]`).
+To use SQLite in your application test suite when production runs PostgreSQL, keep the default `postgres` feature for production and add `laravel-rust = { version = "0.3", features = ["database-sqlite"] }` under `[dev-dependencies]` (or switch crate features with `default-features = false, features = ["sqlite"]`).
 
 ## Share existing tables during a cutover
 

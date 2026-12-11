@@ -8,7 +8,7 @@ Diagnose startup validation failures, `401`/`403`/`503` responses, extractor pan
 | --- | --- | --- |
 | App refuses to start outside `local`/`testing` | `APP_URL` is plain HTTP, missing a host, or includes credentials, query or fragment | Set `APP_URL` to a clean `https://` origin (plus optional base path) in staging and production. |
 | Configuration error on prefixes or lifetimes | Non-positive TTL, invalid character in `MCP_OAUTH_TOKEN_PREFIX`/`CLIENT_ID_PREFIX`, or invalid/too-long `MCP_OAUTH_TABLE_PREFIX` | Use positive integers for TTLs, ASCII `[A-Za-z0-9_-]` for token/client prefixes and a valid SQL identifier that keeps full table names within 63 bytes. |
-| Database compile error when disabling default features | Laravel for Rust 0.2 requires at least one database driver feature enabled | Enable exactly one driver feature (`postgres`, `mysql` or `sqlite`) when setting `default-features = false`. |
+| Database compile error when disabling default features | Laravel for Rust 0.3 requires at least one database driver feature enabled | Enable exactly one driver feature (`postgres`, `mysql` or `sqlite`) when setting `default-features = false`. |
 | Integer user ID schema mismatch | Database stores `BIGINT` user IDs while the default store binds string IDs | Call `.with_integer_user_ids()` on `McpOAuthServiceProvider` and manage the table schema with app-owned migrations (`MCP_OAUTH_MIGRATIONS=false`). |
 
 ## HTTP responses from `/mcp` and `/oauth/*`
@@ -27,7 +27,7 @@ Diagnose startup validation failures, `401`/`403`/`503` responses, extractor pan
 
 ### `Auth<User>` is empty inside an `McpAuthenticate` route
 
-On Laravel for Rust 0.2, `McpAuthenticate<U>` installs `McpGrant` and `McpUser<U>` rather than populating `Auth<U>`. Read `McpUser<U>` inside `McpAuthenticate` routes, or use `Authenticate::via::<McpTokens<User>>()` when you need `Auth<User>` and do not need OAuth discovery challenges, scope enforcement or guest methods.
+On Laravel for Rust 0.3, `McpAuthenticate<U>` installs `McpGrant` and `McpUser<U>` rather than populating `Auth<U>`. Read `McpUser<U>` inside `McpAuthenticate` routes, or use `Authenticate::via::<McpTokens<User>>()` when you need `Auth<User>` and do not need OAuth discovery challenges, scope enforcement or guest methods.
 
 ### Assistants do not receive a refresh token
 
