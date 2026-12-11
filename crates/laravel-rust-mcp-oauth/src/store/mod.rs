@@ -1,6 +1,9 @@
 //! Writer-backed OAuth persistence and transactional credential claims.
 
+mod read;
 mod records;
+
+use read::{Projected, Scalar, StoredQuery};
 
 pub use records::{
     Approval, Authorization, Client, ClientMetadata, Code, CodeExchange, Connection, Digest, Grant, Pending,
@@ -11,7 +14,7 @@ use std::collections::HashMap;
 
 use jiff::{SignedDuration, Timestamp};
 use laravel::auth::{Authenticatable, UserProvider};
-use laravel::db::{self, Builder, Expr, FromRow, IntoExpr, Json, Values, any, col, exists, values};
+use laravel::db::{self, Builder, Decode, Expr, IntoExpr, Json, Values, any, col, exists, values};
 use laravel::event;
 
 use crate::config::McpOAuthConfig;
@@ -91,13 +94,13 @@ impl Store {
         Ok(self
             .table(CLIENT)
             .filter(col("client_id").eq(client_id))
-            .first()
+            .first_record()
             .await?)
     }
 
     /// Find a registration by its internal ID.
     pub async fn client(&self, id: &str) -> Result<Option<Client>> {
-        Ok(self.row(CLIENT, id).first().await?)
+        Ok(self.row(CLIENT, id).first_record().await?)
     }
 
     /// Insert or refresh a CIMD client while retaining its internal ID.
@@ -131,14 +134,14 @@ impl Store {
                     .set("id", laravel::str::ulid().to_string())
                     .set("metadata_fetched_at", now);
                 if self.table(CLIENT).insert_or_ignore(row).await? != 0 {
-                    return client_row.first().await;
+                    return client_row.first_record().await;
                 }
             }
 
             let mut current = client_row
                 .clone()
                 .lock_for_update()
-                .first::<Client>()
+                .first_record::<Client>()
                 .await?
                 .filter(|client| client.client_id == id);
             if let Some(client) = current.as_mut() {
@@ -157,7 +160,7 @@ impl Store {
                             updated_at: now,
                         })
                         .await?;
-                    return client_row.first().await;
+                    return client_row.first_record().await;
                 }
                 if client.redirect_uris.is_empty() {
                     return Ok(current);
@@ -172,7 +175,7 @@ impl Store {
                         updated_at: now,
                     })
                     .await?;
-                return client_row.first().await;
+                return client_row.first_record().await;
             }
             Ok(current)
         })
@@ -207,7 +210,7 @@ impl Store {
             let row = clients
                 .filter(col("client_id").eq(id))
                 .filter(col("registration").eq("cimd"));
-            if let Some(client) = row.clone().first::<Client>().await? {
+            if let Some(client) = row.clone().first_record::<Client>().await? {
                 let fetched_at = next_metadata_version(client.metadata_fetched_at, now)?;
                 row.update(values! {
                     redirect_uris: Json(empty_callbacks),
@@ -265,7 +268,7 @@ impl Store {
             .filter(col("revoked_at").is_null())
             .order_by(col("id").asc())
             .lock_for_update()
-            .get::<Grant>()
+            .get_records::<Grant>()
             .await?;
         if let Some(grant) = candidates
             .into_iter()
@@ -302,7 +305,7 @@ impl Store {
 
     /// Read an active grant from the writer.
     pub async fn find_active_grant(&self, id: &str) -> Result<Option<Grant>> {
-        Ok(self.active_grant(id).first().await?)
+        Ok(self.active_grant(id).first_record().await?)
     }
 
     fn active_grant(&self, id: &str) -> Builder {
@@ -327,13 +330,13 @@ impl Store {
             .table(GRANT)
             .filter(col("user_id").eq(self.user_id(user)?))
             .order_by(col("id").desc())
-            .get::<Grant>()
+            .get_records::<Grant>()
             .await?;
         let client_ids = grants.iter().map(|grant| grant.client_id.as_str());
         let clients = self
             .table(CLIENT)
             .filter(col("id").is_in(client_ids))
-            .get::<Client>()
+            .get_records::<Client>()
             .await?;
         let clients = clients
             .into_iter()
@@ -370,9 +373,12 @@ impl Store {
             .filter(col("revoked_at").is_null());
         Ok(db::transaction(async |_| {
             query.update(values! { id: col("id") }).await?;
-            let ids = query.select(["id"]).lock_for_update().get::<String>().await?;
+            let ids = query
+                .lock_for_update()
+                .get_checked::<Scalar<String>>(&["id"])
+                .await?;
             let mut count = 0;
-            for id in ids {
+            for Scalar(id) in ids {
                 count += u64::from(self.revoke_one(self.active_grant(&id), &id, reason, now).await?);
             }
             Ok(count)
@@ -400,9 +406,11 @@ impl Store {
         let hash = digest.as_str();
         let matching = self
             .table(TOKEN)
-            .filter(any([col("access_hash").eq(hash), col("refresh_hash").eq(hash)]))
-            .select(["id", "mcp_grant_id"]);
-        let Some((id, grant_id)) = matching.first::<(i64, String)>().await? else {
+            .filter(any([col("access_hash").eq(hash), col("refresh_hash").eq(hash)]));
+        let Some((id, grant_id)) = matching
+            .first_checked::<(i64, String)>(&["id", "mcp_grant_id"])
+            .await?
+        else {
             return Ok(());
         };
         Ok(db::transaction(async |_| {
@@ -414,21 +422,20 @@ impl Store {
             }
             let token = self
                 .row(TOKEN, id)
-                .select([
+                .lock_for_update()
+                .first_checked::<(
+                    Option<Timestamp>,
+                    String,
+                    Timestamp,
+                    Option<String>,
+                    Option<Timestamp>,
+                )>(&[
                     "revoked_at",
                     "access_hash",
                     "access_expires_at",
                     "refresh_hash",
                     "refresh_expires_at",
                 ])
-                .lock_for_update()
-                .first::<(
-                    Option<Timestamp>,
-                    String,
-                    Timestamp,
-                    Option<String>,
-                    Option<Timestamp>,
-                )>()
                 .await?;
             if let Some((None, access, access_expires, refresh, refresh_expires)) = token
                 && ((access == hash && access_expires > now)
@@ -495,7 +502,7 @@ impl Store {
     pub async fn find_live_pending(&self, id: &str, now: Timestamp) -> Result<Option<Pending>> {
         Ok(self
             .row(PENDING, id)
-            .first::<Pending>()
+            .first_record::<Pending>()
             .await?
             .filter(|pending| pending.expires_at > now))
     }
@@ -517,7 +524,7 @@ impl Store {
             let Some(mut pending) = row
                 .clone()
                 .lock_for_update()
-                .first::<Pending>()
+                .first_record::<Pending>()
                 .await?
                 .filter(|pending| pending.expires_at > now)
             else {
@@ -528,7 +535,7 @@ impl Store {
             let client = self
                 .row(CLIENT, pending.client_id.as_str())
                 .lock_for_update()
-                .first::<Client>()
+                .first_record::<Client>()
                 .await?;
             if !client.is_some_and(|client| client.matches_redirect(&pending.authorization.redirect_uri)) {
                 row.delete().await?;
@@ -601,7 +608,7 @@ impl Store {
 
     /// Read a code by row ID, for as long as it is retained.
     pub async fn code(&self, id: i64) -> Result<Option<Code>> {
-        Ok(self.row(CODE, id).first().await?)
+        Ok(self.row(CODE, id).first_record().await?)
     }
 
     /// Spend the code by digest and issue a pair in the same transaction.
@@ -619,7 +626,7 @@ impl Store {
         Ok(db::transaction(async |_| {
             let row = self.table(CODE).filter(col("code_hash").eq(hash.as_str()));
             Self::lock_sqlite_row(&row).await?;
-            let Some(mut code) = row.clone().lock_for_update().first::<Code>().await? else {
+            let Some(mut code) = row.clone().lock_for_update().first_record::<Code>().await? else {
                 return Ok(CodeExchange::Missing);
             };
             if code.used_at.is_some() {
@@ -639,7 +646,7 @@ impl Store {
                 .table(CLIENT)
                 .filter(col("id").is_in(grant_client))
                 .lock_for_update()
-                .first::<Client>()
+                .first_record::<Client>()
                 .await?;
             let pair = match client {
                 Some(client) if client.matches_redirect(&code.authorization.redirect_uri) => self
@@ -665,7 +672,7 @@ impl Store {
         Ok(db::transaction(async |_| {
             let row = self.row(CODE, code);
             row.update(values! { id: col("id") }).await?;
-            let Some(code) = row.lock_for_update().first::<Code>().await? else {
+            let Some(code) = row.lock_for_update().first_record::<Code>().await? else {
                 return Ok(0);
             };
             self.lock_active_grant(&code.grant_id).await?;
@@ -733,7 +740,7 @@ impl Store {
 
     async fn lock_grant(query: Builder) -> laravel::Result<Option<Grant>> {
         Self::lock_sqlite_row(&query).await?;
-        query.lock_for_update().first().await
+        query.lock_for_update().first_record().await
     }
 
     /// Read a token by its access digest on the writer. Check its expiry and revocation before use.
@@ -741,7 +748,7 @@ impl Store {
         Ok(self
             .table(TOKEN)
             .filter(col("access_hash").eq(digest.as_str()))
-            .first()
+            .first_record()
             .await?)
     }
 
@@ -750,7 +757,7 @@ impl Store {
         Ok(self
             .table(TOKEN)
             .filter(col("refresh_hash").eq(digest.as_str()))
-            .first()
+            .first_record()
             .await?)
     }
 
@@ -771,7 +778,7 @@ impl Store {
                 return Ok(RefreshExchange::Rejected);
             };
             let row = self.row(TOKEN, observed.id);
-            let Some(token) = row.clone().lock_for_update().first::<Token>().await? else {
+            let Some(token) = row.clone().lock_for_update().first_record::<Token>().await? else {
                 return Ok(RefreshExchange::Rejected);
             };
             if token.rotated_at != observed.rotated_at || token.replaced_by_id != observed.replaced_by_id {
@@ -815,7 +822,7 @@ impl Store {
         let row = self
             .row(TOKEN, id)
             .filter(col("mcp_grant_id").eq(token.grant_id.as_str()));
-        let Some(successor) = row.clone().lock_for_update().first::<Token>().await? else {
+        let Some(successor) = row.clone().lock_for_update().first_record::<Token>().await? else {
             return Ok(false);
         };
         if successor.revoked_at.is_some()
@@ -855,7 +862,7 @@ impl Store {
             let current = query
                 .clone()
                 .filter(exists(self.active_grant(&token.grant_id)))
-                .first::<Token>()
+                .first_record::<Token>()
                 .await?;
             let Some(current) = current.filter(|current| access_is_live(current, now)) else {
                 return Ok(false);
@@ -869,7 +876,7 @@ impl Store {
             let Some(grant) = self.lock_active_grant(&token.grant_id).await? else {
                 return Ok((false, None));
             };
-            let current = query.clone().lock_for_update().first::<Token>().await?;
+            let current = query.clone().lock_for_update().first_record::<Token>().await?;
             let Some(current) = current.filter(|current| access_is_live(current, now)) else {
                 return Ok((false, None));
             };
@@ -911,11 +918,10 @@ impl Store {
     async fn touch_usage_row(row: Builder, now: Timestamp) -> laravel::Result<()> {
         let last_used = row
             .clone()
-            .select(["last_used_at"])
             .lock_for_update()
-            .first::<Option<Timestamp>>()
+            .first_checked::<Scalar<Option<Timestamp>>>(&["last_used_at"])
             .await?;
-        if last_used.is_some_and(|last| last.is_none_or(|last| last <= usage_cutoff(now))) {
+        if last_used.is_some_and(|Scalar(last)| last.is_none_or(|last| last <= usage_cutoff(now))) {
             row.update(values! { last_used_at: now, updated_at: now }).await?;
         }
         Ok(())
@@ -938,7 +944,7 @@ impl Store {
         for client in self
             .table(CLIENT)
             .order_by(col("client_id").asc())
-            .get::<Client>()
+            .get_records::<Client>()
             .await?
         {
             let count = self
@@ -1059,31 +1065,26 @@ impl Store {
 /// can't keep it on one table forever; a later sweep picks them up.
 async fn prune_batches<Id, Row, DeleteFuture, const N: usize>(
     query: &Builder,
-    columns: [&str; N],
+    columns: [&'static str; N],
     inspect: impl Fn(Row) -> (Id, bool),
     delete: impl Fn(Builder, Vec<Id>) -> DeleteFuture + Sync,
 ) -> laravel::Result<u64>
 where
-    Row: FromRow + Send,
+    Row: Projected + Send,
     DeleteFuture: Future<Output = laravel::Result<u64>> + Send,
-    Id: Clone + IntoExpr + Send + Sync,
-    (Id,): FromRow + Send,
+    Id: Clone + Decode + IntoExpr + Send + Sync,
 {
     let highest = query
         .clone()
-        .select(["id"])
         .order_by(col("id").desc())
         .limit(1)
-        .get::<(Id,)>()
-        .await?
-        .into_iter()
-        .next();
-    let Some((highest,)) = highest else {
+        .first_checked::<Scalar<Id>>(&["id"])
+        .await?;
+    let Some(Scalar(highest)) = highest else {
         return Ok(0);
     };
     let rows = query
         .clone()
-        .select(columns)
         .filter(col("id").le(highest))
         .order_by(col("id").asc());
     let mut after = None;
@@ -1096,7 +1097,7 @@ where
         let (last, deleted) = db::transaction_with_attempts(3, async |_| {
             // Acquire SQLite's writer lock before reading a page that may be deleted.
             Store::lock_sqlite_row(query).await?;
-            let page = page.clone().limit(500).get::<Row>().await?;
+            let page = page.clone().limit(500).get_checked::<Row>(&columns).await?;
             let mut last = None;
             let mut candidates = Vec::new();
             for row in page {
@@ -1113,7 +1114,7 @@ where
                 .clone()
                 .filter(col("id").is_in(candidates))
                 .lock_for_update()
-                .get::<Row>()
+                .get_checked::<Row>(&columns)
                 .await?;
             let expired: Vec<_> = locked
                 .into_iter()

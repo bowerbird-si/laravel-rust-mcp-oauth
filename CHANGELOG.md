@@ -18,6 +18,7 @@ Requires `laravel-rust` 0.3 (was 0.2).
 
 ### Fixed
 
+- Reject malformed SQLite text in OAuth records instead of using replacement characters for account IDs or other stored values.
 - Round the remaining rate-limit delay up to whole seconds and return at least one second in `Retry-After`.
 
 ### Migration from 0.1

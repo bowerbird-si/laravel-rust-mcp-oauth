@@ -1165,6 +1165,57 @@ async fn pruning_preserves_clients_until_their_pending_approvals_expire() {
 }
 
 #[tokio::test]
+async fn sqlite_rejects_malformed_oauth_text_without_rejecting_real_replacement_characters() {
+    Backend::Sqlite
+        .run(builder(), false, |app| async move {
+            app.scope(async || {
+                let store = laravel::resolve::<Store>().await.unwrap();
+                let client = store
+                    .insert_dcr_client(&client("mcp_c_sqlite_text"), now())
+                    .await
+                    .unwrap();
+                let account = "account-\u{fffd}";
+                let grant = store
+                    .create_or_reuse_grant(account, &client, "example", &[], now())
+                    .await
+                    .unwrap();
+                let grants = db::table("mcp_grants").filter(col("id").eq(grant.id.as_str()));
+                let read = store.find_active_grant(&grant.id).await.unwrap().unwrap();
+                assert_eq!(read.user_id, account);
+
+                let invalid = b"account-\xff".as_slice();
+                grants
+                    .update(values! {
+                        user_id: db::expr(db::raw!("CAST({invalid} AS TEXT)")),
+                    })
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    store.find_active_grant(&grant.id).await,
+                    Err(laravel_rust_mcp_oauth::error::Error::Store(error))
+                        if error.to_string().contains("invalid Unicode in SQLite OAuth column user_id")
+                ));
+
+                let invalid_scopes = b"[\"\xff\"]".as_slice();
+                grants
+                    .update(values! {
+                        user_id: account,
+                        scopes: db::expr(db::raw!("CAST({invalid_scopes} AS TEXT)")),
+                    })
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    store.find_active_grant(&grant.id).await,
+                    Err(laravel_rust_mcp_oauth::error::Error::Store(error))
+                        if error.to_string().contains("invalid Unicode in SQLite OAuth column scopes")
+                ));
+            })
+            .await;
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn prune_pages_through_fresh_clients_without_checking_dependencies() {
     Backend::Sqlite
         .run(builder(), false, |app| async move {
