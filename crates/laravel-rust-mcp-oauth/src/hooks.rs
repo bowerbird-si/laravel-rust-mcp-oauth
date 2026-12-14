@@ -39,18 +39,11 @@ impl<U> PersonalAccessToken<U> {
     }
 }
 
+pub(crate) type PersonalAccessTokenResolver<U> = Hook<Secret, Option<PersonalAccessToken<U>>>;
+
 pub(crate) struct PersonalAccessTokens<U> {
     pub(crate) prefix: String,
-    pub(crate) resolve: Hook<Secret, Option<PersonalAccessToken<U>>>,
-}
-
-impl<U> Clone for PersonalAccessTokens<U> {
-    fn clone(&self) -> Self {
-        Self {
-            prefix: self.prefix.clone(),
-            resolve: self.resolve.clone(),
-        }
-    }
+    pub(crate) resolve: PersonalAccessTokenResolver<U>,
 }
 
 /// The hooks an application passed to `McpOAuthServiceProvider`.
@@ -58,6 +51,7 @@ pub struct Hooks<U> {
     pub(crate) can_approve: Option<Hook<U, bool>>,
     pub(crate) can_use: Option<Hook<U, bool>>,
     pub(crate) on_grant: Option<Hook<Grant, ()>>,
+    pub(crate) resolve_personal_access_token: Option<PersonalAccessTokenResolver<U>>,
     pub(crate) register_url: Option<String>,
 }
 
@@ -67,6 +61,7 @@ impl<U> Clone for Hooks<U> {
             can_approve: self.can_approve.clone(),
             can_use: self.can_use.clone(),
             on_grant: self.on_grant.clone(),
+            resolve_personal_access_token: self.resolve_personal_access_token.clone(),
             register_url: self.register_url.clone(),
         }
     }
@@ -78,6 +73,7 @@ impl<U> Default for Hooks<U> {
             can_approve: None,
             can_use: None,
             on_grant: None,
+            resolve_personal_access_token: None,
             register_url: None,
         }
     }

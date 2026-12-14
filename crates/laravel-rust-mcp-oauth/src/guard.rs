@@ -10,7 +10,7 @@ use url::Url;
 
 use crate::config::McpOAuthConfig;
 use crate::facade::account_key;
-use crate::hooks::{Hooks, PersonalAccessToken, PersonalAccessTokens};
+use crate::hooks::{Hooks, PersonalAccessToken};
 use crate::protocol::{challenge, guest, metadata::Urls, scope, secret};
 use crate::store::{Digest, Store, Token};
 
@@ -305,7 +305,7 @@ type FindUser<U> = for<'a> fn(
 /// methods, scopes, or the `McpGrant` and `McpUser` extractors.
 pub struct McpTokens<U: Authenticatable> {
     find_user: FindUser<U>,
-    pub(crate) personal_access_tokens: Option<PersonalAccessTokens<U>>,
+    pub(crate) personal_access_token_prefix: Option<String>,
 }
 
 impl<U: Authenticatable> McpTokens<U> {
@@ -313,7 +313,7 @@ impl<U: Authenticatable> McpTokens<U> {
     #[must_use]
     pub fn for_provider<P: UserProvider<User = U>>() -> Self {
         Self {
-            personal_access_tokens: None,
+            personal_access_token_prefix: None,
             find_user: |store, id| {
                 Box::pin(async move {
                     let provider = laravel::resolve::<P>().await?;
@@ -385,10 +385,10 @@ impl AccessError {
 
 impl<U: Authenticatable> McpTokens<U> {
     async fn check_access(&self, bearer: &str) -> Result<Option<Accepted<U>>, AccessError> {
-        if let Some(tokens) = &self.personal_access_tokens
-            && bearer.starts_with(&tokens.prefix)
+        if let Some(prefix) = &self.personal_access_token_prefix
+            && bearer.starts_with(prefix)
         {
-            return check_personal_access(tokens, bearer)
+            return check_personal_access(bearer)
                 .await
                 .map_err(|_| AccessError::PersonalAccessToken);
         }
@@ -448,16 +448,16 @@ impl<U: Authenticatable> McpTokens<U> {
     }
 }
 
-async fn check_personal_access<U: Authenticatable>(
-    tokens: &PersonalAccessTokens<U>,
-    bearer: &str,
-) -> laravel::Result<Option<Accepted<U>>> {
-    let Some(PersonalAccessToken { id, user, scopes }) =
-        (tokens.resolve)(secret::Secret::presented(bearer)).await?
+async fn check_personal_access<U: Authenticatable>(bearer: &str) -> laravel::Result<Option<Accepted<U>>> {
+    let hooks = laravel::resolve::<Hooks<U>>().await?;
+    let resolve = hooks
+        .resolve_personal_access_token
+        .as_ref()
+        .ok_or_else(|| laravel::Error::msg("Missing personal access token resolver."))?;
+    let Some(PersonalAccessToken { id, user, scopes }) = resolve(secret::Secret::presented(bearer)).await?
     else {
         return Ok(None);
     };
-    let hooks = laravel::resolve::<Hooks<U>>().await?;
     if !hooks.can_use(user.clone()).await? {
         return Ok(None);
     }

@@ -207,6 +207,10 @@ impl<P: UserProvider> ServiceProvider for McpOAuthServiceProvider<P> {
             can_approve: self.can_approve.clone(),
             can_use: self.can_use.clone(),
             on_grant: self.on_grant.clone(),
+            resolve_personal_access_token: self
+                .personal_access_tokens
+                .as_ref()
+                .map(|tokens| tokens.resolve.clone()),
             register_url: self.register_url.clone(),
         };
         app.singleton(move |_: Container| {
@@ -221,12 +225,15 @@ impl<P: UserProvider> ServiceProvider for McpOAuthServiceProvider<P> {
                 store
             })
         });
-        let personal_access_tokens = self.personal_access_tokens.clone();
+        let personal_access_token_prefix = self
+            .personal_access_tokens
+            .as_ref()
+            .map(|tokens| tokens.prefix.clone());
         app.singleton(move |_: Container| {
-            let personal_access_tokens = personal_access_tokens.clone();
+            let personal_access_token_prefix = personal_access_token_prefix.clone();
             async move {
                 let mut guard = crate::guard::McpTokens::<P::User>::for_provider::<P>();
-                guard.personal_access_tokens = personal_access_tokens;
+                guard.personal_access_token_prefix = personal_access_token_prefix;
                 Ok(guard)
             }
         });
