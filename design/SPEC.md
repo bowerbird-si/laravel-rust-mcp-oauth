@@ -87,13 +87,13 @@ route.middleware(McpAuthenticate::<User>::new()).group(|route| {
 3. loads the body within the framework's body limit. A guest method runs only for a `POST` with
    `Content-Type: application/json` (parameters allowed) and one JSON-RPC 2.0 message with a listed
    method. The route still receives the original bytes;
-4. otherwise requires `Authorization: Bearer <token>`, hashes it and loads token, grant and user from the
-   **writer** connection, so a revocation or suspension in another request is seen at once even with read
-   replicas;
+4. otherwise reads one `Authorization: Bearer <token>` header and checks its length and characters.
+   OAuth tokens are hashed and checked against the grant on the **writer** connection. If the
+   application opted in to personal access tokens, a matching prefix goes only to its resolver;
 5. refuses an expired or revoked token, a revoked grant, a token for another resource, a user the
    `can_use` hook refuses, and a token without the required scopes;
 6. puts the `McpGrant` and the checked user in the request extensions, records `last_used_at` at most
-   every five minutes, and runs the route.
+   every five minutes for OAuth tokens, and runs the route.
 
 It checks scopes **before** the MCP server runs, because an MCP server turns errors inside a tool into
 tool results, and the HTTP 403 challenge would be lost.
@@ -105,13 +105,27 @@ Answers:
 | No token | 401 | `Bearer resource_metadata="<url>", scope="<scopes>"` |
 | Invalid, expired or revoked token | 401 | the same, plus `error="invalid_token", error_description="…"` |
 | Token without a required scope | 403 | `Bearer error="insufficient_scope", scope="<missing>", resource_metadata="<url>"` |
-| The token store can't be read | 503 | none; `Retry-After: 5` |
+| The token store or personal access token verifier is unavailable | 503 | none; `Retry-After: 5` |
 
 Every answer carries `Cache-Control: no-store` and a JSON body
 `{"error": "...", "error_description": "..."}`. A 401 without a token has no `error` attribute in the
 header (RFC 6750 §3.1). The 401 challenge advertises the route's required scopes when set. Otherwise,
 it advertises only the default scope, the first configured scope. It appends `offline_access` and lists
 each scope once. Quoted strings in the header are escaped.
+
+### Personal access tokens
+
+`McpOAuthServiceProvider::personal_access_tokens` takes an ASCII prefix and an async resolver.
+At boot, neither prefix may start with the other. Both `McpAuthenticate` and `McpTokens`
+route matching credentials to the resolver without querying the OAuth store. The callback
+receives a redacting `Secret` and returns a user, non-secret record ID and scopes in
+`PersonalAccessToken<U>`. A miss rejects the credential and an error becomes a generic
+503. The usual `can_use` hook runs after the resolver. The application owns the lifecycle
+of these credentials.
+
+The middleware validates and enforces the resolved scopes before inserting `McpGrant` and
+`McpUser<U>`. Personal access grants expose their record ID and empty OAuth client fields.
+`McpGrant::is_personal_access_token` identifies the grant source.
 
 ### Use the grant
 

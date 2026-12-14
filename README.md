@@ -8,13 +8,15 @@ OAuth 2.1 sign-in for MCP servers in [Laravel for Rust](https://github.com/larav
 
 It gives your application the discovery documents assistants look for, client registration with Client ID Metadata Documents and dynamic registration, an approval page that uses your own sign-in, rotating tokens with replay detection, and `McpAuthenticate`, middleware that protects your MCP route. It works today with any route handler, including an `rmcp` service. The middleware is designed for [Laravel's first-party MCP server](https://github.com/laravel/rust-framework/pull/321), which is unreleased, and compatibility is still unverified.
 
+Both MCP guards can also accept [application-managed personal access tokens](docs/cookbook.md#accept-application-managed-personal-access-tokens) when you opt in.
+
 **Status:** alpha. The API may change in a minor release while the version is 0.x; see the [changelog](CHANGELOG.md).
 
 ## Quick start
 
 ```toml
 [dependencies]
-laravel-rust-mcp-oauth = "0.2"
+laravel-rust-mcp-oauth = "0.3"
 ```
 
 ```rust
@@ -100,7 +102,7 @@ See the [guide](docs/index.md): [getting started](docs/getting-started.md), [pro
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-186 tests · 10 fuzz targets (counted by `kit readme`)
+192 tests · 10 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

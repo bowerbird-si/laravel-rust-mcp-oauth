@@ -1,6 +1,6 @@
 # Protecting routes
 
-`McpAuthenticate` checks the bearer token on your MCP route and gives your tools the grant and the user who approved it.
+`McpAuthenticate` checks the bearer token on your MCP route and gives your tools the grant and its authenticated user.
 
 ## The middleware
 
@@ -31,9 +31,9 @@ It checks everything before your MCP server runs. An MCP server turns errors ins
 | No token | 401 | `Bearer resource_metadata="…", scope="mcp offline_access"` |
 | Invalid, expired or revoked token, or a user `can_use` refuses | 401 | the same, with `error="invalid_token"` and a description |
 | A required scope is missing | 403 | `Bearer error="insufficient_scope", scope="<missing>", resource_metadata="…"` |
-| The database can't be read | 503 | none; `Retry-After: 5` |
+| The OAuth store or personal access token verifier is unavailable | 503 | none; `Retry-After: 5` |
 
-Errors return JSON, `{"error": "...", "error_description": "..."}`, with `Cache-Control: no-store`. The 503 matters: a 401 during a database outage would make every assistant throw away its token and ask its user to sign in again.
+Errors return JSON, `{"error": "...", "error_description": "..."}`, with `Cache-Control: no-store`. A 503 tells clients to retry when verification is unavailable.
 
 For `OPTIONS` with an allowed `Origin`, the guard echoes the origin and allows the methods in `Allow`.
 It allows the headers `authorization`, `content-type`, `mcp-protocol-version`, `mcp-session-id` and
@@ -57,7 +57,7 @@ pub async fn list_projects(#[extract] user: McpUser<User>, #[extract] grant: Mcp
 ```
 
 - `McpUser<U>` is the user the middleware already checked. It costs no extra query.
-- `grant.client_family()` is an analytics label from a known CIMD client ID or selected known callback. Other clients are labeled `other`. Use `grant.id()` or the authenticated user for enforcement such as rate limits.
+- `grant.client_family()` is an analytics label from a known CIMD client ID or selected known callback. Other OAuth clients are labeled `other`. For personal access tokens, both OAuth client getters return an empty string. Use the authenticated user or the grant ID together with its source for enforcement such as rate limits.
 - On a route without `McpAuthenticate` both extractors fail with a 500 that names the middleware.
 
 ### Tools for some scopes only
@@ -79,11 +79,27 @@ A hidden tool answers a direct call with JSON-RPC `-32602`, not an HTTP 403. Whe
 
 `McpAuthenticate` makes the authenticated user available through `McpUser<U>`, not `Auth<User>`. Use `McpUser<U>` in handlers protected by this middleware.
 
-`McpTokens<U>` is also available as a request guard for routes with no guest methods. A token store outage returns HTTP 503 with `Retry-After: 5`.
+`McpTokens<U>` is also available as a request guard for routes with no guest methods. The guard supports both credential sources and applies the origin and `can_use` checks. It returns HTTP 503 with `Retry-After: 5` when verification is unavailable. Use `McpAuthenticate` to enforce route scopes and return discovery challenges.
 
 ```rust
 route.middleware(Authenticate::via::<McpTokens<User>>())
 ```
+
+## Personal access tokens
+
+By default, the guards only accept OAuth bearer tokens. To accept application-managed personal
+access tokens alongside them, configure a distinct prefix and async resolver with
+[`personal_access_tokens`](cookbook.md#accept-application-managed-personal-access-tokens).
+
+Both guards check the bearer input before routing. A matching prefix sends the full credential to
+the resolver only. When the resolver finds no token, `McpAuthenticate` returns the usual 401
+`invalid_token` challenge. Resolver errors return 503 `temporarily_unavailable` with
+`Retry-After: 5` and `Cache-Control: no-store`. `McpAuthenticate` checks the scopes the resolver
+granted and returns the usual 403 `insufficient_scope` challenge when needed.
+
+Both sources provide `McpUser<U>` and `McpGrant` on routes using `McpAuthenticate`.
+Use `grant.is_personal_access_token()` to distinguish them. For a personal access token,
+`grant.id()` is the application's non-secret token record ID.
 
 ## Suspending users
 

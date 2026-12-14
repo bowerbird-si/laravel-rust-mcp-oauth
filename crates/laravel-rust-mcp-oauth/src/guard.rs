@@ -1,6 +1,6 @@
 //! Authentication middleware and request extractors for MCP routes.
 
-use std::{future::Future, marker::PhantomData, ops::Deref, pin::Pin};
+use std::{collections::HashSet, fmt, future::Future, marker::PhantomData, ops::Deref, pin::Pin};
 
 use laravel::auth::{Authenticatable, RequestGuard, UserProvider};
 use laravel::axum::{extract::FromRequestParts, http::request::Parts};
@@ -9,11 +9,12 @@ use laravel::http::{Json, Method, Middleware, Next, Request, Response, StatusCod
 use url::Url;
 
 use crate::config::McpOAuthConfig;
-use crate::hooks::Hooks;
-use crate::protocol::{challenge, guest, metadata::Urls, secret};
+use crate::facade::account_key;
+use crate::hooks::{Hooks, PersonalAccessToken, PersonalAccessTokens};
+use crate::protocol::{challenge, guest, metadata::Urls, scope, secret};
 use crate::store::{Digest, Store, Token};
 
-/// Protect an MCP route with OAuth bearer tokens.
+/// Protect an MCP route with OAuth or opt-in personal access bearer tokens.
 ///
 /// ```ignore
 /// route.any("/mcp", mcp_endpoint).middleware(
@@ -131,7 +132,10 @@ impl<U: Authenticatable> Middleware for McpAuthenticate<U> {
         let accepted = match check_access::<U>(bearer).await {
             Ok(Some(value)) => value,
             Ok(None) => return invalid(),
-            Err(_) => return Ok(store_unavailable()),
+            Err(AccessError::OAuth(_)) => return Ok(store_unavailable()),
+            Err(AccessError::PersonalAccessToken) => {
+                return Ok(authentication_unavailable(PERSONAL_ACCESS_UNAVAILABLE));
+            }
         };
         let missing: Vec<_> = self
             .scopes
@@ -160,7 +164,7 @@ impl<U: Authenticatable> Middleware for McpAuthenticate<U> {
     }
 }
 
-/// The checked OAuth grant made available to a handler by [`McpAuthenticate`].
+/// The checked bearer grant made available to a handler by [`McpAuthenticate`].
 ///
 /// ```
 /// use laravel_rust_mcp_oauth::guard::McpGrant;
@@ -169,32 +173,65 @@ impl<U: Authenticatable> Middleware for McpAuthenticate<U> {
 ///     grant.can("mcp:write")
 /// }
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct McpGrant {
     id: String,
-    client_id: String,
+    client_id: Option<String>,
     client_family: String,
     scopes: Vec<String>,
     user_id: String,
 }
 
+impl fmt::Debug for McpGrant {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = formatter.debug_struct("McpGrant");
+        if let Some(client_id) = &self.client_id {
+            debug
+                .field("id", &self.id)
+                .field("client_id", client_id)
+                .field("client_family", &self.client_family)
+                .field("scopes", &self.scopes)
+                .field("user_id", &self.user_id)
+                .finish()
+        } else {
+            debug
+                .field("personal_access_token", &true)
+                .finish_non_exhaustive()
+        }
+    }
+}
+
 impl McpGrant {
-    /// The grant's ID.
+    /// The OAuth grant ID or the application-supplied personal access token ID.
     pub fn id(&self) -> &str {
         &self.id
     }
 
-    /// The client's public OAuth identifier.
+    /// The client's public OAuth identifier. Empty for personal access tokens.
     pub fn client_id(&self) -> &str {
-        &self.client_id
+        self.client_id.as_deref().unwrap_or_default()
     }
 
-    /// The analytics family recorded at approval. Use the grant ID or user for enforcement.
+    /// Whether this grant came from the application's personal access token resolver.
+    ///
+    /// ```
+    /// use laravel_rust_mcp_oauth::McpGrant;
+    ///
+    /// fn has_oauth_client(grant: &McpGrant) -> bool {
+    ///     !grant.is_personal_access_token()
+    /// }
+    /// ```
+    pub fn is_personal_access_token(&self) -> bool {
+        self.client_id.is_none()
+    }
+
+    /// The analytics family recorded at OAuth approval. Empty for personal access tokens.
+    /// Use the grant ID or user for enforcement.
     pub fn client_family(&self) -> &str {
         &self.client_family
     }
 
-    /// Scopes approved for this grant.
+    /// Scopes granted to this credential.
     pub fn scopes(&self) -> &[String] {
         &self.scopes
     }
@@ -265,9 +302,10 @@ type FindUser<U> = for<'a> fn(
 ///
 /// The provider registers this guard. On these routes the framework's `Auth<User>` can
 /// read the user. Use [`McpAuthenticate`] when a route needs OAuth challenges, guest
-/// methods, scopes, or OAuth-specific extractors.
+/// methods, scopes, or the `McpGrant` and `McpUser` extractors.
 pub struct McpTokens<U: Authenticatable> {
     find_user: FindUser<U>,
+    pub(crate) personal_access_tokens: Option<PersonalAccessTokens<U>>,
 }
 
 impl<U: Authenticatable> McpTokens<U> {
@@ -275,6 +313,7 @@ impl<U: Authenticatable> McpTokens<U> {
     #[must_use]
     pub fn for_provider<P: UserProvider<User = U>>() -> Self {
         Self {
+            personal_access_tokens: None,
             find_user: |store, id| {
                 Box::pin(async move {
                     let provider = laravel::resolve::<P>().await?;
@@ -299,7 +338,11 @@ impl<U: Authenticatable> RequestGuard for McpTokens<U> {
         let Some(bearer) = access_bearer(request) else {
             return Ok(None);
         };
-        let Some(accepted) = self.check_access(bearer).await? else {
+        let Some(accepted) = self
+            .check_access(bearer)
+            .await
+            .map_err(AccessError::into_framework)?
+        else {
             return Ok(None);
         };
         let touched = accepted.record_use().await.map_err(store_unavailable_error)?;
@@ -308,22 +351,51 @@ impl<U: Authenticatable> RequestGuard for McpTokens<U> {
 }
 
 struct Accepted<U> {
-    store: Inject<Store>,
-    token: Token,
+    oauth: Option<(Inject<Store>, Token)>,
     grant: McpGrant,
     user: U,
 }
 
 impl<U> Accepted<U> {
     async fn record_use(&self) -> crate::error::Result<bool> {
-        self.store
-            .touch_access(&self.token, laravel::now().timestamp())
-            .await
+        match &self.oauth {
+            Some((store, token)) => store.touch_access(token, laravel::now().timestamp()).await,
+            None => Ok(true),
+        }
+    }
+}
+
+enum AccessError {
+    OAuth(laravel::Error),
+    PersonalAccessToken,
+}
+
+impl AccessError {
+    fn into_framework(self) -> laravel::Error {
+        match self {
+            Self::OAuth(error) => error,
+            Self::PersonalAccessToken => {
+                laravel::abort_with(StatusCode::SERVICE_UNAVAILABLE, PERSONAL_ACCESS_UNAVAILABLE)
+                    .with_header(header::RETRY_AFTER, "5")
+                    .with_header(header::CACHE_CONTROL, "no-store")
+            }
+        }
     }
 }
 
 impl<U: Authenticatable> McpTokens<U> {
-    async fn check_access(&self, bearer: &str) -> laravel::Result<Option<Accepted<U>>> {
+    async fn check_access(&self, bearer: &str) -> Result<Option<Accepted<U>>, AccessError> {
+        if let Some(tokens) = &self.personal_access_tokens
+            && bearer.starts_with(&tokens.prefix)
+        {
+            return check_personal_access(tokens, bearer)
+                .await
+                .map_err(|_| AccessError::PersonalAccessToken);
+        }
+        self.check_oauth_access(bearer).await.map_err(AccessError::OAuth)
+    }
+
+    async fn check_oauth_access(&self, bearer: &str) -> laravel::Result<Option<Accepted<U>>> {
         let store = laravel::resolve::<Store>().await?;
         let digest = Digest::from_hex(secret::digest(bearer)).map_err(framework_error)?;
         let Some(token) = store
@@ -363,23 +435,59 @@ impl<U: Authenticatable> McpTokens<U> {
         };
         let grant = McpGrant {
             id: grant.id,
-            client_id: client.client_id,
+            client_id: Some(client.client_id),
             client_family: grant.family,
             scopes: grant.scopes,
             user_id: grant.user_id,
         };
         Ok(Some(Accepted {
-            store,
-            token,
+            oauth: Some((store, token)),
             grant,
             user,
         }))
     }
 }
 
-async fn check_access<U: Authenticatable>(bearer: &str) -> laravel::Result<Option<Accepted<U>>> {
+async fn check_personal_access<U: Authenticatable>(
+    tokens: &PersonalAccessTokens<U>,
+    bearer: &str,
+) -> laravel::Result<Option<Accepted<U>>> {
+    let Some(PersonalAccessToken { id, user, scopes }) =
+        (tokens.resolve)(secret::Secret::presented(bearer)).await?
+    else {
+        return Ok(None);
+    };
+    let hooks = laravel::resolve::<Hooks<U>>().await?;
+    if !hooks.can_use(user.clone()).await? {
+        return Ok(None);
+    }
+    if id.trim().is_empty() || id == bearer || scopes.iter().any(|value| !scope::valid_token(value)) {
+        return Err(laravel::Error::msg("Invalid personal access token grant."));
+    }
+    let mut seen = HashSet::new();
+    let scopes = scopes
+        .iter()
+        .filter(|value| seen.insert(*value))
+        .cloned()
+        .collect();
+    let grant = McpGrant {
+        id,
+        client_id: None,
+        client_family: String::new(),
+        scopes,
+        user_id: account_key(&user)?,
+    };
+    Ok(Some(Accepted {
+        oauth: None,
+        grant,
+        user,
+    }))
+}
+
+async fn check_access<U: Authenticatable>(bearer: &str) -> Result<Option<Accepted<U>>, AccessError> {
     laravel::resolve::<McpTokens<U>>()
-        .await?
+        .await
+        .map_err(AccessError::OAuth)?
         .check_access(bearer)
         .await
 }
@@ -429,9 +537,10 @@ fn access_bearer(request: &Request) -> Option<&str> {
         return None;
     }
     let bearer = request.bearer_token()?;
-    // The digest only needs to fit the limit. Existing access credentials can have an
-    // older prefix, and only the access-hash column is looked up.
-    secret::fits(bearer).then_some(bearer)
+    // Older OAuth credentials can have a different prefix.
+    (secret::fits(bearer)
+        && !bearer.contains(|character: char| character.is_whitespace() || character.is_control()))
+    .then_some(bearer)
 }
 
 fn unauthorized(
@@ -462,11 +571,17 @@ fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
         .with_header(header::CACHE_CONTROL, "no-store")
 }
 
+const PERSONAL_ACCESS_UNAVAILABLE: &str = "Personal access token verification is temporarily unavailable.";
+
 fn store_unavailable() -> Response {
+    authentication_unavailable("The OAuth token store is temporarily unavailable.")
+}
+
+fn authentication_unavailable(description: &str) -> Response {
     oauth_error(
         StatusCode::SERVICE_UNAVAILABLE,
         "temporarily_unavailable",
-        "The OAuth token store is temporarily unavailable.",
+        description,
     )
     .with_header(header::RETRY_AFTER, "5")
 }

@@ -28,6 +28,7 @@ pub use config::McpOAuthConfig;
 pub use events::{GrantCreated, GrantRevoked, RefreshTokenReplayed};
 pub use facade::{Connection, McpOAuth};
 pub use guard::{McpAuthenticate, McpGrant, McpTokens, McpUser};
+pub use hooks::PersonalAccessToken;
 pub use http::{AppDisplay, AppVerdict, ApprovalView, ScopeLine, UserDisplay};
 pub use protocol::known_clients::KnownClient;
 pub use provider::McpOAuthServiceProvider;

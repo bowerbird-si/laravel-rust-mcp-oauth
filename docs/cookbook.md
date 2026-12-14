@@ -63,6 +63,36 @@ route.post("/mcp/write", write_handler).middleware(
 
 When a token holds `["mcp", "offline_access"]` but not `"mcp:write"`, `/mcp/write` answers `403` with `WWW-Authenticate: Bearer error="insufficient_scope", scope="mcp:write", resource_metadata="..."` (listing only the missing scopes) and `Cache-Control: no-store`. Inside a handler you can also check `grant.can("mcp:write")` before running individual tools.
 
+## Accept application-managed personal access tokens
+
+Add the resolver to your existing provider registration. In this example, `verify_mcp_token`
+is an application function that returns `laravel::Result<Option<PersonalAccessToken<User>>>`.
+
+```rust
+use laravel_rust_mcp_oauth::McpOAuthServiceProvider;
+
+let provider = McpOAuthServiceProvider::<Users>::new()
+    .personal_access_tokens("pat_", |token| async move {
+        verify_mcp_token(token.expose()).await
+    });
+```
+
+Choose a nonempty prefix made of ASCII letters, digits, underscores or hyphens. The
+application refuses to boot if either prefix starts with the other. The OAuth prefix
+defaults to `mcp_` and is set by `MCP_OAUTH_TOKEN_PREFIX`. Also reserve the new prefix
+from any OAuth credentials that are still live from an older configuration.
+
+Verify the token for this MCP resource on each call. If valid, return
+`Ok(Some(PersonalAccessToken::new(record_id, user, scopes)))` with a stable, non-secret record ID.
+Pass each scope as a separate case-sensitive OAuth scope token. Duplicate scopes are removed in
+first-seen order and an empty list grants no scopes. Return `Ok(None)` for unknown, expired or
+revoked tokens, and an error when the application cannot check the token.
+
+Your application manages issuance, storage, expiry and revocation for these credentials.
+The package checks account eligibility with `can_use` and applies `require_scopes` on routes
+using [`McpAuthenticate`](protecting-routes.md). Send either credential in
+`Authorization: Bearer <token>`.
+
 ## Brand the approval page and register a known client
 
 Customize how users, scopes and trusted first-party or partner assistants appear on the OAuth approval screen using setters on `McpOAuthServiceProvider`:

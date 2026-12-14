@@ -6,6 +6,16 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
+### Added
+
+- Opt in to application-managed personal access tokens with `McpOAuthServiceProvider::personal_access_tokens`. Both MCP guards accept these credentials alongside OAuth tokens. `McpAuthenticate` applies the same eligibility and scope checks and exposes the grant source through `McpGrant::is_personal_access_token`.
+
+### Changed
+
+- Package kit upgraded to v0.3.21.
+
 ## [0.2.0] - 2026-12-11
 
 Requires `laravel-rust` 0.3 (was 0.2).

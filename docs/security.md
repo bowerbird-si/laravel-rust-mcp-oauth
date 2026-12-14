@@ -27,6 +27,19 @@ This page lists what the crate does against each attack on an MCP sign-in, and h
 | A pending approval disappears during pruning | Unexpired pending approvals keep their client registrations |
 | A database outage logging everyone out | A token that can't be checked gets 503, not 401 |
 
+## Application-managed personal access tokens
+
+When you opt in, the crate requires disjoint OAuth and personal access token prefixes at boot.
+Both guards check the origin and bearer input before resolving a token. A credential sent to the
+personal access token resolver stays on that path, even if the resolver rejects it or reports an
+error. The resolver receives a credential that redacts its debug output. Resolver errors are
+replaced with a generic 503, and `McpAuthenticate` enforces its required scopes for both
+credential sources.
+
+The application owns the personal access token lifecycle and verifies that the credential is valid
+for this MCP resource on each request. The OAuth connection list, revocation endpoint and
+`revoke_all` manage OAuth grants. Revoke personal access tokens in the application's credential store.
+
 ## Reporting a vulnerability
 
 Please report it privately through [GitHub's private vulnerability reporting](https://github.com/bowerbird-si/laravel-rust-mcp-oauth/security/advisories/new), not in a public issue. See [SECURITY.md](https://github.com/bowerbird-si/laravel-rust-mcp-oauth/blob/main/SECURITY.md).

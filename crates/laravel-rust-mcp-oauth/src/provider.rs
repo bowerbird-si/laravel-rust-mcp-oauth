@@ -8,14 +8,14 @@ use laravel::console::{Console, clap, command};
 use laravel::container::{Container, Inject, Registrar};
 use laravel::foundation::ServiceProvider;
 
-use crate::config::McpOAuthConfig;
+use crate::config::{McpOAuthConfig, safe_prefix};
 use crate::error::Error;
 use crate::store::{Grant, Store};
 
 laravel::db::migrations!(pub(crate) fn migrations = "database/migrations");
 
-use crate::hooks::{Hook, Hooks};
-use crate::protocol::known_clients::KnownClient;
+use crate::hooks::{Hook, Hooks, PersonalAccessToken, PersonalAccessTokens};
+use crate::protocol::{known_clients::KnownClient, secret::Secret};
 use crate::{
     clients::ClientRegistry,
     fetch::FakeDocuments,
@@ -35,6 +35,7 @@ pub struct McpOAuthServiceProvider<P: UserProvider> {
     can_use: Option<Hook<P::User, bool>>,
     register_url: Option<String>,
     on_grant: Option<Hook<Grant, ()>>,
+    personal_access_tokens: Option<PersonalAccessTokens<P::User>>,
     known_clients: Vec<KnownClient>,
     documents: Option<FakeDocuments>,
     page: PageSettings<P::User>,
@@ -49,6 +50,7 @@ impl<P: UserProvider> Default for McpOAuthServiceProvider<P> {
             can_use: None,
             register_url: None,
             on_grant: None,
+            personal_access_tokens: None,
             known_clients: Vec::new(),
             documents: None,
             page: PageSettings {
@@ -105,6 +107,36 @@ impl<P: UserProvider> McpOAuthServiceProvider<P> {
         Fut: Future<Output = laravel::Result<()>> + Send + 'static,
     {
         self.on_grant = Some(Arc::new(move |grant| Box::pin(notify(grant))));
+        self
+    }
+
+    /// Accept application-managed personal access tokens on protected MCP routes.
+    ///
+    /// The prefix must be nonempty ASCII letters, digits, underscores or hyphens, and
+    /// neither it nor the OAuth token prefix may start with the other. Invalid prefixes
+    /// stop application boot. Matching credentials only go to this resolver.
+    ///
+    /// The resolver verifies the full token for this MCP resource and returns its current
+    /// user and scopes. Return `Ok(None)` for unknown, expired or revoked tokens. Return
+    /// an error if verification is unavailable. The package checks `can_use` and any
+    /// route scopes after verification.
+    ///
+    /// ```ignore
+    /// McpOAuthServiceProvider::<Users>::new()
+    ///     .personal_access_tokens("pat_", |token| async move {
+    ///         verify_mcp_token(token.expose()).await
+    ///     });
+    /// ```
+    #[must_use]
+    pub fn personal_access_tokens<F, Fut>(mut self, prefix: impl Into<String>, resolve: F) -> Self
+    where
+        F: Fn(Secret) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = laravel::Result<Option<PersonalAccessToken<P::User>>>> + Send + 'static,
+    {
+        self.personal_access_tokens = Some(PersonalAccessTokens {
+            prefix: prefix.into(),
+            resolve: Arc::new(move |token| Box::pin(resolve(token))),
+        });
         self
     }
 
@@ -189,7 +221,15 @@ impl<P: UserProvider> ServiceProvider for McpOAuthServiceProvider<P> {
                 store
             })
         });
-        app.singleton(|_: Container| async { Ok(crate::guard::McpTokens::<P::User>::for_provider::<P>()) });
+        let personal_access_tokens = self.personal_access_tokens.clone();
+        app.singleton(move |_: Container| {
+            let personal_access_tokens = personal_access_tokens.clone();
+            async move {
+                let mut guard = crate::guard::McpTokens::<P::User>::for_provider::<P>();
+                guard.personal_access_tokens = personal_access_tokens;
+                Ok(guard)
+            }
+        });
         {
             let known = self.known_clients.clone();
             let documents = self.documents.clone();
@@ -225,6 +265,15 @@ impl<P: UserProvider> ServiceProvider for McpOAuthServiceProvider<P> {
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
         let config = app.config().section::<McpOAuthConfig>();
         config.validate(&app.config().app).map_err(framework_error)?;
+        if let Some(tokens) = &self.personal_access_tokens
+            && (!safe_prefix(&tokens.prefix, b"_-")
+                || tokens.prefix.starts_with(&config.token_prefix)
+                || config.token_prefix.starts_with(&tokens.prefix))
+        {
+            return Err(laravel::Error::msg(
+                "the personal access token prefix must use ASCII letters, digits, underscores or hyphens and be disjoint from MCP_OAUTH_TOKEN_PREFIX",
+            ));
+        }
         if self.integer_user_ids && config.migrations {
             return Err(laravel::Error::msg(
                 "integer OAuth user IDs require application-owned migrations",

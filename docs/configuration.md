@@ -40,6 +40,7 @@ Hooks and lists that an environment variable can't hold go on the provider:
 | --- | --- | --- |
 | `can_approve(f)` | Who may approve a connection | [The approval page](approval-page.md) |
 | `can_use(f)` | Whether a user's tokens work right now | [Protecting routes](protecting-routes.md) |
+| `personal_access_tokens(prefix, resolver)` | Enable application-managed personal access tokens alongside OAuth | [Cookbook](cookbook.md#accept-application-managed-personal-access-tokens) |
 | `register_url(url)` | The create-account link for guests | [The approval page](approval-page.md) |
 | `user_display(f)` | The name and email the approval page shows | [The approval page](approval-page.md) |
 | `scope_label(scope, label)` | What a scope lets the app do | [The approval page](approval-page.md) |

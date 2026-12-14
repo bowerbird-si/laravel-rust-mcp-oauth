@@ -1,7 +1,13 @@
 //! HTTP integration tests for the OAuth guard and application facade.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use jiff::Timestamp;
 use laravel::Application;
@@ -13,6 +19,7 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
 use laravel::http::{Json, Method, Request, middleware::LimitBody};
 use laravel::testing::{MakesConsoleRequests, MakesHttpRequests, TestRequest, TestResponse};
+use laravel_rust_mcp_oauth::PersonalAccessToken;
 use laravel_rust_mcp_oauth::events::{GrantCreated, GrantRevoked, RevocationReason};
 use laravel_rust_mcp_oauth::facade::McpOAuth;
 use laravel_rust_mcp_oauth::guard::{McpAuthenticate, McpGrant, McpTokens, McpUser};
@@ -143,6 +150,7 @@ async fn identity(grant: McpGrant, McpUser(user): McpUser<User>) -> Json<Value> 
         "can_write": grant.can("mcp:write"),
         "user": user.0,
         "grant_user": grant.user_id(),
+        "personal_access_token": grant.is_personal_access_token(),
     }))
 }
 
@@ -479,6 +487,7 @@ async fn authenticated_handlers_receive_the_checked_grant_and_user(app: Applicat
             "can_write": false,
             "user": 1,
             "grant_user": "1",
+            "personal_access_token": false,
         }));
 }
 
@@ -507,6 +516,208 @@ async fn authenticate_via_resolves_the_same_checked_user(app: Application) {
         .await
         .assert_ok()
         .assert_json_path("user", 1);
+}
+
+fn dual_auth_builder(calls: Arc<AtomicUsize>) -> ApplicationBuilder {
+    builder_with_provider(
+        McpOAuthServiceProvider::<Users>::new()
+            .personal_access_tokens("pat_", move |bearer| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    assert_eq!(format!("{bearer:?}"), "[redacted]");
+                    match bearer.expose() {
+                        "pat_write" => Ok(Some(PersonalAccessToken::new(
+                            "record-42",
+                            User(2),
+                            ["mcp", "mcp:write", "mcp"],
+                        ))),
+                        "pat_read" => Ok(Some(PersonalAccessToken::new("record-43", User(2), ["mcp"]))),
+                        "pat_denied" => Ok(Some(PersonalAccessToken::new("record-44", User(3), ["mcp"]))),
+                        "pat_invalid_scopes" => Ok(Some(PersonalAccessToken::new(
+                            "record-45",
+                            User(2),
+                            ["mcp mcp:write"],
+                        ))),
+                        "pat_outage" => Err(laravel::Error::msg(format!(
+                            "internal resolver failure for {}",
+                            bearer.expose()
+                        ))),
+                        _ => Ok(None),
+                    }
+                }
+            })
+            .can_use(|user| async move { Ok(user.0 != 3) }),
+    )
+}
+
+#[laravel::test(app = application)]
+async fn personal_access_tokens_require_opt_in(app: Application) {
+    invalid_token(&rpc(&app, "/mcp", CALL).token("pat_write").await);
+    app.get("/via").token("pat_write").await.assert_unauthorized();
+}
+
+#[tokio::test]
+async fn dual_auth_checks_both_credentials_and_exposes_the_grant_source() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = dual_auth_builder(calls.clone()).refresh_database().create();
+    let oauth = app.scope(async || token(1).await).await;
+
+    rpc(&app, "/identity", CALL)
+        .token(&oauth.access)
+        .await
+        .assert_ok()
+        .assert_json_path("personal_access_token", false)
+        .assert_json_path("user", 1);
+    app.get("/via")
+        .token(&oauth.access)
+        .await
+        .assert_ok()
+        .assert_json_path("user", 1);
+    app.get("/via")
+        .header("origin", "https://elsewhere.example")
+        .token(&oauth.access)
+        .await
+        .assert_unauthorized();
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    rpc(&app, "/identity", CALL)
+        .token("pat_write")
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({
+            "grant": "record-42",
+            "client": "",
+            "family": "",
+            "scopes": ["mcp", "mcp:write"],
+            "can_write": true,
+            "user": 2,
+            "grant_user": "2",
+            "personal_access_token": true,
+        }));
+    rpc(&app, "/scoped", CALL).token("pat_write").await.assert_ok();
+    let missing = rpc(&app, "/scoped", CALL).token("pat_read").await;
+    error(&missing, 403, "insufficient_scope");
+    missing.assert_header(
+        "www-authenticate",
+        &format!(r#"Bearer error="insufficient_scope", scope="mcp:write", resource_metadata="{METADATA}""#),
+    );
+    app.get("/via")
+        .header("origin", ORIGIN)
+        .token("pat_write")
+        .await
+        .assert_ok()
+        .assert_json_path("user", 2);
+
+    invalid_token(&rpc(&app, "/mcp", CALL).token("pat_denied").await);
+    app.get("/via").token("pat_denied").await.assert_unauthorized();
+    assert_eq!(calls.load(Ordering::Relaxed), 6);
+}
+
+#[tokio::test]
+async fn personal_access_tokens_never_fall_through_to_oauth_storage() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = dual_auth_builder(calls.clone()).refresh_database().create();
+    let oauth = app.scope(async || token(1).await).await;
+    app.scope(async || {
+        db::query!("alter table mcp_tokens rename to unavailable_tokens")
+            .statement()
+            .await
+            .unwrap();
+    })
+    .await;
+
+    // Any OAuth access lookup now returns 503. A resolver miss still returns 401.
+    error(
+        &rpc(&app, "/mcp", CALL).token(&oauth.access).await,
+        503,
+        "temporarily_unavailable",
+    );
+    invalid_token(&rpc(&app, "/mcp", CALL).token("pat_unknown").await);
+    app.get("/via").token("pat_unknown").await.assert_unauthorized();
+    rpc(&app, "/mcp", CALL).token("pat_read").await.assert_ok();
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
+async fn personal_access_token_resolver_errors_are_redacted() {
+    let app = dual_auth_builder(Arc::new(AtomicUsize::new(0))).create();
+    for bearer in ["pat_outage", "pat_invalid_scopes"] {
+        let response = rpc(&app, "/mcp", CALL).token(bearer).await;
+        error(&response, 503, "temporarily_unavailable");
+        response
+            .assert_header("retry-after", "5")
+            .assert_header_missing("www-authenticate")
+            .assert_dont_see(bearer)
+            .assert_dont_see("internal resolver failure");
+
+        app.get("/via")
+            .header("accept", "application/json")
+            .token(bearer)
+            .await
+            .assert_status(503)
+            .assert_header("retry-after", "5")
+            .assert_header("cache-control", "no-store")
+            .assert_dont_see(bearer)
+            .assert_dont_see("internal resolver failure");
+    }
+}
+
+#[tokio::test]
+async fn malformed_bearers_guest_methods_and_disallowed_origins_never_reach_the_resolver() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = dual_auth_builder(calls.clone()).create();
+    for bearer in [
+        "pat_ trailing".to_owned(),
+        "pat_a ".to_owned(),
+        "pat_a\tb".to_owned(),
+        format!("pat_{}", "a".repeat(secret::MAX_TOKEN_LEN)),
+    ] {
+        invalid_token(&rpc(&app, "/mcp", CALL).token(&bearer).await);
+        app.get("/via").token(&bearer).await.assert_unauthorized();
+    }
+
+    let response = rpc(&app, "/mcp", CALL)
+        .header("origin", "https://elsewhere.example")
+        .token("pat_write")
+        .await;
+    error(&response, 403, "invalid_origin");
+    app.get("/via")
+        .header("origin", "https://elsewhere.example")
+        .token("pat_write")
+        .await
+        .assert_unauthorized();
+    rpc(&app, "/mcp", DISCOVER).token("pat_write").await.assert_ok();
+    app.request(Method::OPTIONS, "/mcp")
+        .header("origin", ORIGIN)
+        .token("pat_write")
+        .await
+        .assert_no_content();
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn boot_requires_safe_and_disjoint_personal_access_token_prefixes() {
+    for prefix in ["", "pat.", "pat é", "pat_é", "mcp_", "mcp", "mcp_pat_"] {
+        let app = builder_with_provider(
+            McpOAuthServiceProvider::<Users>::new().personal_access_tokens(prefix, |_| async { Ok(None) }),
+        )
+        .create();
+        let error = app.boot().await.unwrap_err();
+        assert!(
+            error.to_string().contains("personal access token prefix"),
+            "{prefix:?}"
+        );
+    }
+    let app = dual_auth_builder(Arc::new(AtomicUsize::new(0)))
+        .with_env("MCP_OAUTH_TOKEN_PREFIX", "pat_custom_")
+        .create();
+    assert!(
+        app.boot()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("personal access token prefix")
+    );
 }
 
 #[laravel::test(app = application)]

@@ -30,11 +30,15 @@ impl TokenKind {
     }
 }
 
-/// A generated credential that redacts its value in debug output.
+/// A credential that redacts its value in debug output.
 pub struct Secret(String);
 
 impl Secret {
-    /// Expose the credential for delivery to its client or hashing for storage.
+    pub(crate) fn presented(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+
+    /// Expose the credential for delivery, hashing, or verification.
     ///
     /// ```
     /// use laravel_rust_mcp_oauth::protocol::secret::{TokenKind, generate};

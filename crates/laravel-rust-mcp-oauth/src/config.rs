@@ -205,7 +205,7 @@ impl McpOAuthConfig {
     }
 }
 
-fn safe_prefix(value: &str, extra: &[u8]) -> bool {
+pub(crate) fn safe_prefix(value: &str, extra: &[u8]) -> bool {
     !value.is_empty()
         && value
             .bytes()

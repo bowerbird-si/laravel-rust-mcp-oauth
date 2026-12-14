@@ -7,6 +7,7 @@ test names are listed in `docs/security.md` once they exist.
 
 - **Grants**: a person's permission for one app to act as them on the MCP server.
 - **Access and refresh tokens**, and **authorization codes**: bearer credentials for a grant.
+- **Personal access tokens**: application-managed bearer credentials accepted when explicitly enabled.
 - **The approval decision**: a person's click that creates a grant.
 - **The server's network position**: the CIMD fetcher makes outbound requests on anyone's behalf.
 
@@ -54,6 +55,9 @@ test names are listed in `docs/security.md` once they exist.
 | A refresh requests fewer scopes than its tokens would carry | A nonempty refresh scope must equal the approved set. Wider and narrower sets are rejected before rotation. Empty and omitted scopes use the approved set |
 | Storage outage forcing mass re-authentication | A store error gives 503, not 401 |
 | A challenge prompts assistants to request privileged scopes | A 401 offers the scopes explicitly required by the route or just the first configured scope, plus `offline_access` |
+| A personal access token is checked as an OAuth grant | Boot requires disjoint prefixes. After origin, header count and bearer bounds are checked, a matching prefix goes exclusively to the application resolver. A miss or error terminates authentication |
+| A personal access token bypasses account or route policy | Both guards check `can_use`. The middleware checks the route's required scopes against the resolver's validated scope tokens before running the route |
+| A personal access token leaks through a resolver error | The token wrapper redacts debug output. The guards discard resolver errors and send a generic 503. The application supplies a non-secret record ID and controls all logging inside the resolver |
 | Header injection in the challenge | Quoted strings escaped in `WWW-Authenticate` |
 
 ## Out of scope
@@ -61,3 +65,4 @@ test names are listed in `docs/security.md` once they exist.
 - A compromised application server or database with write access.
 - Malware on the person's machine that reads the client's token store.
 - The security of the application's own sign-in; the approval page relies on it.
+- Application-managed personal access token issuance, storage, expiry, revocation and resource binding. The package relies on the application resolver for these checks.
