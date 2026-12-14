@@ -16,6 +16,12 @@ use crate::store::{Digest, Store, Token};
 
 /// Protect an MCP route with OAuth or opt-in personal access bearer tokens.
 ///
+/// For either credential source, an invalid token returns 401 `invalid_token` and missing
+/// scopes return 403 `insufficient_scope`. Both responses carry an RFC 9728
+/// `WWW-Authenticate` challenge. An unavailable store or resolver returns 503
+/// `temporarily_unavailable` with `Retry-After: 5` and no challenge. These errors use
+/// OAuth JSON bodies and `Cache-Control: no-store`.
+///
 /// ```ignore
 /// route.any("/mcp", mcp_endpoint).middleware(
 ///     McpAuthenticate::<User>::new()
@@ -129,7 +135,7 @@ impl<U: Authenticatable> Middleware for McpAuthenticate<U> {
             );
         };
 
-        let accepted = match check_access::<U>(bearer).await {
+        let accepted = match check_access::<U>(&request, bearer).await {
             Ok(Some(value)) => value,
             Ok(None) => return invalid(),
             Err(AccessError::OAuth(_)) => return Ok(store_unavailable()),
@@ -301,8 +307,18 @@ type FindUser<U> = for<'a> fn(
 /// A bearer-token guard for `Authenticate::via::<McpTokens<User>>()`.
 ///
 /// The provider registers this guard. On these routes the framework's `Auth<User>` can
-/// read the user. Use [`McpAuthenticate`] when a route needs OAuth challenges, guest
-/// methods, scopes, or the `McpGrant` and `McpUser` extractors.
+/// read the user. Both credential sources follow Laravel's [`RequestGuard`] contract.
+/// Missing or invalid credentials return `Ok(None)`, which produces Laravel's standard
+/// unauthenticated response without an OAuth JSON body or `WWW-Authenticate` challenge.
+/// An unavailable store or resolver returns a Laravel 503 error with `Retry-After: 5`
+/// and `Cache-Control: no-store`.
+///
+/// Use [`McpAuthenticate`] for OAuth challenges, guest methods, required scopes, or the
+/// `McpGrant` and `McpUser` extractors.
+///
+/// ```ignore
+/// route.get("/api/user", show).middleware(Authenticate::via::<McpTokens<User>>());
+/// ```
 pub struct McpTokens<U: Authenticatable> {
     find_user: FindUser<U>,
     pub(crate) personal_access_token_prefix: Option<String>,
@@ -339,7 +355,7 @@ impl<U: Authenticatable> RequestGuard for McpTokens<U> {
             return Ok(None);
         };
         let Some(accepted) = self
-            .check_access(bearer)
+            .check_access(request, bearer)
             .await
             .map_err(AccessError::into_framework)?
         else {
@@ -384,10 +400,22 @@ impl AccessError {
 }
 
 impl<U: Authenticatable> McpTokens<U> {
-    async fn check_access(&self, bearer: &str) -> Result<Option<Accepted<U>>, AccessError> {
+    async fn check_access(
+        &self,
+        request: &Request,
+        bearer: &str,
+    ) -> Result<Option<Accepted<U>>, AccessError> {
         if let Some(prefix) = &self.personal_access_token_prefix
             && bearer.starts_with(prefix)
         {
+            // `access_bearer` has already checked that there is exactly one field.
+            let Some(bearer) = request
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|value| parse_personal_access_authorization(value.as_bytes()))
+            else {
+                return Ok(None);
+            };
             return check_personal_access(bearer)
                 .await
                 .map_err(|_| AccessError::PersonalAccessToken);
@@ -484,11 +512,14 @@ async fn check_personal_access<U: Authenticatable>(bearer: &str) -> laravel::Res
     }))
 }
 
-async fn check_access<U: Authenticatable>(bearer: &str) -> Result<Option<Accepted<U>>, AccessError> {
+async fn check_access<U: Authenticatable>(
+    request: &Request,
+    bearer: &str,
+) -> Result<Option<Accepted<U>>, AccessError> {
     laravel::resolve::<McpTokens<U>>()
         .await
         .map_err(AccessError::OAuth)?
-        .check_access(bearer)
+        .check_access(request, bearer)
         .await
 }
 
@@ -537,10 +568,32 @@ fn access_bearer(request: &Request) -> Option<&str> {
         return None;
     }
     let bearer = request.bearer_token()?;
-    // Older OAuth credentials can have a different prefix.
-    (secret::fits(bearer)
-        && !bearer.contains(|character: char| character.is_whitespace() || character.is_control()))
-    .then_some(bearer)
+    // The digest only needs to fit the limit. Existing access credentials can have an
+    // older prefix, and only the access-hash column is looked up.
+    secret::fits(bearer).then_some(bearer)
+}
+
+/// Parse a single raw personal access token Authorization field for the fuzz harness.
+///
+/// ```
+/// use laravel_rust_mcp_oauth::guard::parse_personal_access_authorization;
+/// assert_eq!(parse_personal_access_authorization(b"Bearer pat_read"), Some("pat_read"));
+/// assert_eq!(parse_personal_access_authorization(b"Bearer  pat_read"), None);
+/// ```
+#[doc(hidden)]
+pub fn parse_personal_access_authorization(value: &[u8]) -> Option<&str> {
+    let (scheme, token) = std::str::from_utf8(value).ok()?.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Bearer") || !secret::fits(token) {
+        return None;
+    }
+
+    // RFC 6750 b64token allows padding only after at least one token character.
+    let unpadded = token.trim_end_matches('=');
+    (!unpadded.is_empty()
+        && unpadded
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/".contains(&byte)))
+    .then_some(token)
 }
 
 fn unauthorized(

@@ -87,9 +87,10 @@ route.middleware(McpAuthenticate::<User>::new()).group(|route| {
 3. loads the body within the framework's body limit. A guest method runs only for a `POST` with
    `Content-Type: application/json` (parameters allowed) and one JSON-RPC 2.0 message with a listed
    method. The route still receives the original bytes;
-4. otherwise reads one `Authorization: Bearer <token>` header and checks its length and characters.
-   OAuth tokens are hashed and checked against the grant on the **writer** connection. If the
-   application opted in to personal access tokens, a matching prefix goes only to its resolver;
+4. otherwise extracts a bounded, nonempty bearer from a single `Authorization` field. OAuth tokens
+   are hashed and checked against the grant on the **writer** connection. If the application opted
+   in to personal access tokens, a matching prefix goes only to its resolver after strict raw
+   header validation;
 5. refuses an expired or revoked token, a revoked grant, a token for another resource, a user the
    `can_use` hook refuses, and a token without the required scopes;
 6. puts the `McpGrant` and the checked user in the request extensions, records `last_used_at` at most
@@ -117,7 +118,9 @@ each scope once. Quoted strings in the header are escaped.
 
 `McpOAuthServiceProvider::personal_access_tokens` takes an ASCII prefix and an async resolver.
 At boot, neither prefix may start with the other. Both `McpAuthenticate` and `McpTokens`
-route matching credentials to the resolver without querying the OAuth store. The callback
+route matching credentials to the resolver without querying the OAuth store. Both require a
+case-insensitive `Bearer` scheme, exactly one ASCII space, and an RFC 6750 `b64token` in the
+raw field. The callback
 receives a redacting `Secret` and returns a user, non-secret record ID and scopes in
 `PersonalAccessToken<U>`. A miss rejects the credential and an error becomes a generic
 503. The usual `can_use` hook runs after the resolver. The application owns the lifecycle

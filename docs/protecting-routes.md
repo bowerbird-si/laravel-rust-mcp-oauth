@@ -26,14 +26,17 @@ It checks everything before your MCP server runs. An MCP server turns errors ins
 
 ## Its answers
 
-| Case | Status | `WWW-Authenticate` |
-| --- | --- | --- |
-| No token | 401 | `Bearer resource_metadata="…", scope="mcp offline_access"` |
-| Invalid, expired or revoked token, or a user `can_use` refuses | 401 | the same, with `error="invalid_token"` and a description |
-| A required scope is missing | 403 | `Bearer error="insufficient_scope", scope="<missing>", resource_metadata="…"` |
-| The OAuth store or personal access token verifier is unavailable | 503 | none; `Retry-After: 5` |
+For both OAuth and personal access tokens, `McpAuthenticate` returns JSON with `error` and
+`error_description` fields and sets `Cache-Control: no-store`.
 
-Errors return JSON, `{"error": "...", "error_description": "..."}`, with `Cache-Control: no-store`. A 503 tells clients to retry when verification is unavailable.
+| Case | Status | JSON `error` | `WWW-Authenticate` |
+| --- | --- | --- | --- |
+| No token | 401 | `unauthorized` | `Bearer resource_metadata="…", scope="mcp offline_access"` |
+| Invalid, expired or revoked token, or a user `can_use` refuses | 401 | `invalid_token` | The same challenge with `error="invalid_token"` and a description |
+| A required scope is missing | 403 | `insufficient_scope` | `Bearer error="insufficient_scope", scope="<missing>", resource_metadata="…"` |
+| The OAuth store or personal access token verifier is unavailable | 503 | `temporarily_unavailable` | None. The response includes `Retry-After: 5`. |
+
+The 401 and 403 challenges include the protected resource metadata URL defined by [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728#section-5.1).
 
 For `OPTIONS` with an allowed `Origin`, the guard echoes the origin and allows the methods in `Allow`.
 It allows the headers `authorization`, `content-type`, `mcp-protocol-version`, `mcp-session-id` and
@@ -79,7 +82,12 @@ A hidden tool answers a direct call with JSON-RPC `-32602`, not an HTTP 403. Whe
 
 `McpAuthenticate` makes the authenticated user available through `McpUser<U>`, not `Auth<User>`. Use `McpUser<U>` in handlers protected by this middleware.
 
-`McpTokens<U>` is also available as a request guard for routes with no guest methods. The guard supports both credential sources and applies the origin and `can_use` checks. It returns HTTP 503 with `Retry-After: 5` when verification is unavailable. Use `McpAuthenticate` to enforce route scopes and return discovery challenges.
+`McpTokens<U>` is also available as a Laravel request guard. It applies the origin and `can_use`
+checks to both credential sources. A missing or invalid credential returns `Ok(None)` from the
+guard. Laravel renders its standard unauthenticated response (401 for API requests) without an
+OAuth JSON body or `WWW-Authenticate` challenge. An unavailable OAuth store or personal access token
+verifier returns Laravel's standard 503 response with `Retry-After: 5` and `Cache-Control: no-store`.
+Use `McpAuthenticate` to enforce route scopes and return discovery challenges.
 
 ```rust
 route.middleware(Authenticate::via::<McpTokens<User>>())
@@ -91,11 +99,13 @@ By default, the guards only accept OAuth bearer tokens. To accept application-ma
 access tokens alongside them, configure a distinct prefix and async resolver with
 [`personal_access_tokens`](cookbook.md#accept-application-managed-personal-access-tokens).
 
-Both guards check the bearer input before routing. A matching prefix sends the full credential to
-the resolver only. When the resolver finds no token, `McpAuthenticate` returns the usual 401
-`invalid_token` challenge. Resolver errors return 503 `temporarily_unavailable` with
-`Retry-After: 5` and `Cache-Control: no-store`. `McpAuthenticate` checks the scopes the resolver
-granted and returns the usual 403 `insufficient_scope` challenge when needed.
+Both guards require a single `Authorization` field. If the extracted bearer matches the configured
+prefix, the guard checks the raw field for a case-insensitive `Bearer` scheme, exactly one ASCII
+space, and a token that fits the length limit and follows
+[RFC 6750's bearer token syntax](https://www.rfc-editor.org/rfc/rfc6750#section-2.1).
+Malformed personal access headers are rejected before either verifier runs. A valid header sends
+the full credential only to the resolver. A resolver miss counts as an invalid token and a resolver
+error counts as verifier unavailability, with the same responses described above for each guard.
 
 Both sources provide `McpUser<U>` and `McpGrant` on routes using `McpAuthenticate`.
 Use `grant.is_personal_access_token()` to distinguish them. For a personal access token,

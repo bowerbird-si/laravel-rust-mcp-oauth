@@ -17,7 +17,7 @@ use laravel::db::{self, col, values};
 use laravel::event;
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
-use laravel::http::{Json, Method, Request, middleware::LimitBody};
+use laravel::http::{HeaderValue, Json, Method, Next, Request, Response, header, middleware::LimitBody};
 use laravel::testing::{MakesConsoleRequests, MakesHttpRequests, TestRequest, TestResponse};
 use laravel_rust_mcp_oauth::PersonalAccessToken;
 use laravel_rust_mcp_oauth::events::{GrantCreated, GrantRevoked, RevocationReason};
@@ -186,6 +186,30 @@ fn invalid_token(response: &TestResponse) {
         ),
     )
     .assert_json_path("error_description", DESCRIPTION);
+}
+
+fn via_unauthorized(response: &TestResponse) {
+    response
+        .assert_unauthorized()
+        .assert_header_missing("www-authenticate")
+        .assert_header_missing("retry-after")
+        .assert_json_path("message", "Unauthenticated.");
+    assert!(response.json().get("error").is_none());
+}
+
+fn unavailable(response: &TestResponse) {
+    response
+        .assert_status(503)
+        .assert_header("retry-after", "5")
+        .assert_header("cache-control", "no-store")
+        .assert_header_missing("www-authenticate");
+}
+
+async fn take_oauth_store_offline() {
+    db::query!("alter table mcp_tokens rename to unavailable_tokens")
+        .statement()
+        .await
+        .unwrap();
 }
 
 #[laravel::test(app = application)]
@@ -423,35 +447,34 @@ async fn missing_scopes_are_challenged_before_the_handler_or_usage_update(app: A
     );
 }
 
-#[laravel::test(app = application)]
-async fn a_store_error_requests_retry_without_an_authentication_challenge(app: Application) {
-    let tokens = token(1).await;
-    db::query!("alter table mcp_tokens rename to unavailable_tokens")
-        .statement()
-        .await
-        .unwrap();
+#[tokio::test]
+async fn both_guards_request_retry_during_oauth_store_outages() {
+    let app = builder()
+        .with_env("APP_DEBUG", "false")
+        .refresh_database()
+        .create();
+    let tokens = app.scope(async || token(1).await).await;
+    app.scope(take_oauth_store_offline).await;
     let response = rpc(&app, "/mcp", CALL).token(&tokens.access).await;
-    error(&response, 503, "temporarily_unavailable");
+    unavailable(&response);
     response
-        .assert_header("retry-after", "5")
-        .assert_header_missing("www-authenticate");
-}
+        .assert_exact_json(json!({
+            "error": "temporarily_unavailable",
+            "error_description": "The OAuth token store is temporarily unavailable.",
+        }))
+        .assert_dont_see(&tokens.access)
+        .assert_dont_see("mcp_tokens");
 
-#[laravel::test(app = application)]
-async fn the_request_guard_propagates_a_store_outage_as_service_unavailable(app: Application) {
-    let tokens = token(1).await;
-    db::query!("alter table mcp_tokens rename to unavailable_tokens")
-        .statement()
-        .await
-        .unwrap();
-    app.get("/via")
+    let response = app
+        .get("/via")
         .header("accept", "application/json")
         .token(&tokens.access)
-        .await
-        .assert_status(503)
-        .assert_header("retry-after", "5")
-        .assert_header("cache-control", "no-store")
-        .assert_header_missing("www-authenticate");
+        .await;
+    unavailable(&response);
+    response
+        .assert_exact_json(json!({ "message": "Server Error" }))
+        .assert_dont_see(&tokens.access)
+        .assert_dont_see("mcp_tokens");
 }
 
 #[laravel::test(app = application)]
@@ -506,11 +529,14 @@ async fn extractors_name_the_missing_middleware(app: Application) {
 async fn authenticate_via_resolves_the_same_checked_user(app: Application) {
     let good = token(1).await;
     let denied = token(3).await;
-    app.get("/via")
+    via_unauthorized(&app.get("/via").header("accept", "application/json").await);
+    let response = app
+        .get("/via")
         .header("accept", "application/json")
-        .await
-        .assert_unauthorized();
-    app.get("/via").token(&denied.access).await.assert_unauthorized();
+        .token(&denied.access)
+        .await;
+    via_unauthorized(&response);
+    response.assert_dont_see(&denied.access);
     app.get("/via")
         .token(&good.access)
         .await
@@ -526,7 +552,7 @@ fn dual_auth_builder(calls: Arc<AtomicUsize>) -> ApplicationBuilder {
                 async move {
                     assert_eq!(format!("{bearer:?}"), "[redacted]");
                     match bearer.expose() {
-                        "pat_write" => Ok(Some(PersonalAccessToken::new(
+                        "pat_write" | "pat_-._~+/9==" => Ok(Some(PersonalAccessToken::new(
                             "record-42",
                             User(2),
                             ["mcp", "mcp:write", "mcp"],
@@ -554,6 +580,29 @@ fn dual_auth_builder(calls: Arc<AtomicUsize>) -> ApplicationBuilder {
 async fn personal_access_tokens_require_opt_in(app: Application) {
     invalid_token(&rpc(&app, "/mcp", CALL).token("pat_write").await);
     app.get("/via").token("pat_write").await.assert_unauthorized();
+}
+
+#[tokio::test]
+async fn oauth_bearers_with_whitespace_still_reach_the_store() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    for (builder, bearer) in [
+        (builder(), "pat_legacy credential"),
+        (dual_auth_builder(calls.clone()), "mcp_at_legacy credential"),
+    ] {
+        let app = builder.refresh_database().create();
+        app.scope(take_oauth_store_offline).await;
+
+        let response = rpc(&app, "/mcp", CALL).token(bearer).await;
+        error(&response, 503, "temporarily_unavailable");
+        unavailable(&response);
+        unavailable(
+            &app.get("/via")
+                .header("accept", "application/json")
+                .token(bearer)
+                .await,
+        );
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -594,22 +643,37 @@ async fn dual_auth_checks_both_credentials_and_exposes_the_grant_source() {
             "grant_user": "2",
             "personal_access_token": true,
         }));
-    rpc(&app, "/scoped", CALL).token("pat_write").await.assert_ok();
+    rpc(&app, "/scoped", CALL)
+        .header("authorization", "bEaReR pat_-._~+/9==")
+        .await
+        .assert_ok();
     let missing = rpc(&app, "/scoped", CALL).token("pat_read").await;
     error(&missing, 403, "insufficient_scope");
-    missing.assert_header(
-        "www-authenticate",
-        &format!(r#"Bearer error="insufficient_scope", scope="mcp:write", resource_metadata="{METADATA}""#),
-    );
+    missing
+        .assert_header(
+            "www-authenticate",
+            &format!(
+                r#"Bearer error="insufficient_scope", scope="mcp:write", resource_metadata="{METADATA}""#
+            ),
+        )
+        .assert_dont_see("pat_read");
     app.get("/via")
         .header("origin", ORIGIN)
-        .token("pat_write")
+        .token("pat_read")
         .await
         .assert_ok()
         .assert_json_path("user", 2);
 
-    invalid_token(&rpc(&app, "/mcp", CALL).token("pat_denied").await);
-    app.get("/via").token("pat_denied").await.assert_unauthorized();
+    let response = rpc(&app, "/mcp", CALL).token("pat_denied").await;
+    invalid_token(&response);
+    response.assert_dont_see("pat_denied");
+    let response = app
+        .get("/via")
+        .header("accept", "application/json")
+        .token("pat_denied")
+        .await;
+    via_unauthorized(&response);
+    response.assert_dont_see("pat_denied");
     assert_eq!(calls.load(Ordering::Relaxed), 6);
 }
 
@@ -618,13 +682,7 @@ async fn personal_access_tokens_never_fall_through_to_oauth_storage() {
     let calls = Arc::new(AtomicUsize::new(0));
     let app = dual_auth_builder(calls.clone()).refresh_database().create();
     let oauth = app.scope(async || token(1).await).await;
-    app.scope(async || {
-        db::query!("alter table mcp_tokens rename to unavailable_tokens")
-            .statement()
-            .await
-            .unwrap();
-    })
-    .await;
+    app.scope(take_oauth_store_offline).await;
 
     // Any OAuth access lookup now returns 503. A resolver miss still returns 401.
     error(
@@ -632,8 +690,16 @@ async fn personal_access_tokens_never_fall_through_to_oauth_storage() {
         503,
         "temporarily_unavailable",
     );
-    invalid_token(&rpc(&app, "/mcp", CALL).token("pat_unknown").await);
-    app.get("/via").token("pat_unknown").await.assert_unauthorized();
+    let response = rpc(&app, "/mcp", CALL).token("pat_unknown").await;
+    invalid_token(&response);
+    response.assert_dont_see("pat_unknown");
+    let response = app
+        .get("/via")
+        .header("accept", "application/json")
+        .token("pat_unknown")
+        .await;
+    via_unauthorized(&response);
+    response.assert_dont_see("pat_unknown");
     rpc(&app, "/mcp", CALL).token("pat_read").await.assert_ok();
     assert_eq!(calls.load(Ordering::Relaxed), 3);
 }
@@ -643,39 +709,37 @@ async fn personal_access_token_resolver_errors_are_redacted() {
     let app = dual_auth_builder(Arc::new(AtomicUsize::new(0))).create();
     for bearer in ["pat_outage", "pat_invalid_scopes"] {
         let response = rpc(&app, "/mcp", CALL).token(bearer).await;
-        error(&response, 503, "temporarily_unavailable");
+        unavailable(&response);
         response
-            .assert_header("retry-after", "5")
-            .assert_header_missing("www-authenticate")
+            .assert_exact_json(json!({
+                "error": "temporarily_unavailable",
+                "error_description": "Personal access token verification is temporarily unavailable.",
+            }))
             .assert_dont_see(bearer)
             .assert_dont_see("internal resolver failure");
 
-        app.get("/via")
+        let response = app
+            .get("/via")
             .header("accept", "application/json")
             .token(bearer)
-            .await
-            .assert_status(503)
-            .assert_header("retry-after", "5")
-            .assert_header("cache-control", "no-store")
+            .await;
+        unavailable(&response);
+        assert!(response.json().get("error_description").is_none());
+        response
+            .assert_json_path(
+                "message",
+                "Personal access token verification is temporarily unavailable.",
+            )
+            .assert_dont_see("temporarily_unavailable")
             .assert_dont_see(bearer)
             .assert_dont_see("internal resolver failure");
     }
 }
 
 #[tokio::test]
-async fn malformed_bearers_guest_methods_and_disallowed_origins_never_reach_the_resolver() {
+async fn guest_methods_and_disallowed_origins_never_reach_the_resolver() {
     let calls = Arc::new(AtomicUsize::new(0));
     let app = dual_auth_builder(calls.clone()).create();
-    for bearer in [
-        "pat_ trailing".to_owned(),
-        "pat_a ".to_owned(),
-        "pat_a\tb".to_owned(),
-        format!("pat_{}", "a".repeat(secret::MAX_TOKEN_LEN)),
-    ] {
-        invalid_token(&rpc(&app, "/mcp", CALL).token(&bearer).await);
-        app.get("/via").token(&bearer).await.assert_unauthorized();
-    }
-
     let response = rpc(&app, "/mcp", CALL)
         .header("origin", "https://elsewhere.example")
         .token("pat_write")
@@ -693,6 +757,75 @@ async fn malformed_bearers_guest_methods_and_disallowed_origins_never_reach_the_
         .await
         .assert_no_content();
     assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[laravel::http::middleware]
+async fn append_duplicate_authorization(mut request: Request, next: Next) -> laravel::Result<Response> {
+    // TestRequest::header replaces a field, so append the second field before the guards run.
+    if request.headers().contains_key("x-test-duplicate-authorization") {
+        request
+            .headers_mut()
+            .append(header::AUTHORIZATION, HeaderValue::from_static("Bearer pat_read"));
+    }
+    Ok(next.run(request).await)
+}
+
+#[tokio::test]
+async fn malformed_personal_access_headers_never_reach_either_verifier() {
+    let resolver_calls = Arc::new(AtomicUsize::new(0));
+    let oauth_queries = Arc::new(AtomicUsize::new(0));
+    let app = dual_auth_builder(resolver_calls.clone())
+        .with_middleware(|middleware, _| {
+            middleware.prepend(append_duplicate_authorization);
+        })
+        .refresh_database()
+        .create();
+    let observed_queries = oauth_queries.clone();
+    app.scope(async || {
+        db::listen(move |query| {
+            if query.sql.contains("access_hash") {
+                observed_queries.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    })
+    .await;
+
+    let oversized = format!("Bearer pat_{}", "a".repeat(secret::MAX_TOKEN_LEN));
+    for store_offline in [false, true] {
+        if store_offline {
+            app.scope(take_oauth_store_offline).await;
+        }
+        for (authorization, duplicate) in [
+            ("Bearer \tpat_write", false),
+            ("Bearer  pat_write", false),
+            ("Bearer pat_write", true),
+            ("Bearer pat_write, Bearer other", false),
+            ("Bearer pat_write ", false),
+            ("Bearer pat_write\tx", false),
+            ("Bearer pat_write=xyz", false),
+            ("Bearer pat_write:xyz", false),
+            (oversized.as_str(), false),
+        ] {
+            let with_authorization = |request: TestRequest| {
+                let request = request.header("authorization", authorization);
+                if duplicate {
+                    request.header("x-test-duplicate-authorization", "1")
+                } else {
+                    request
+                }
+            };
+            let response = with_authorization(rpc(&app, "/mcp", CALL)).await;
+            invalid_token(&response);
+            response
+                .assert_header_missing("retry-after")
+                .assert_dont_see("pat_write");
+            let response = with_authorization(app.get("/via").header("accept", "application/json")).await;
+            via_unauthorized(&response);
+            response.assert_dont_see("pat_write");
+        }
+        assert_eq!(resolver_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(oauth_queries.load(Ordering::Relaxed), 0);
+    }
 }
 
 #[tokio::test]

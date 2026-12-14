@@ -55,9 +55,18 @@ test names are listed in `docs/security.md` once they exist.
 | A refresh requests fewer scopes than its tokens would carry | A nonempty refresh scope must equal the approved set. Wider and narrower sets are rejected before rotation. Empty and omitted scopes use the approved set |
 | Storage outage forcing mass re-authentication | A store error gives 503, not 401 |
 | A challenge prompts assistants to request privileged scopes | A 401 offers the scopes explicitly required by the route or just the first configured scope, plus `offline_access` |
-| A personal access token is checked as an OAuth grant | Boot requires disjoint prefixes. After origin, header count and bearer bounds are checked, a matching prefix goes exclusively to the application resolver. A miss or error terminates authentication |
+| A personal access token is checked as an OAuth grant | Boot requires disjoint prefixes. A matching bearer can reach only the application resolver and only after the guard verifies that a single raw Authorization field contains the Bearer scheme, one ASCII space and a bounded RFC 6750 bearer token. A malformed field, resolver miss or error terminates authentication |
 | A personal access token bypasses account or route policy | Both guards check `can_use`. The middleware checks the route's required scopes against the resolver's validated scope tokens before running the route |
 | A personal access token leaks through a resolver error | The token wrapper redacts debug output. The guards discard resolver errors and send a generic 503. The application supplies a non-secret record ID and controls all logging inside the resolver |
+
+Both credential sources have the same response contract within each guard. `McpAuthenticate`
+returns OAuth JSON errors with `Cache-Control: no-store`. The 401 `invalid_token` and 403
+`insufficient_scope` responses include an RFC 9728 `WWW-Authenticate` challenge. The 503
+`temporarily_unavailable` response includes `Retry-After: 5` and omits the challenge.
+`McpTokens` follows Laravel's `RequestGuard` contract. Missing or invalid credentials yield
+`Ok(None)` and Laravel's standard unauthenticated response without an OAuth JSON body or challenge.
+An unavailable store or resolver yields Laravel's 503 response with `Retry-After: 5` and
+`Cache-Control: no-store`.
 | Header injection in the challenge | Quoted strings escaped in `WWW-Authenticate` |
 
 ## Out of scope
