@@ -483,7 +483,7 @@ impl Store {
         expires_at: Timestamp,
         now: Timestamp,
     ) -> Result<String> {
-        let id = laravel::str::Ulid::from(rand::random::<u128>()).to_string();
+        let id = random_ulid_string();
         self.table(PENDING)
             .insert(
                 authorization_values(authorization)
@@ -1203,4 +1203,18 @@ fn authorization_values(authorization: &Authorization) -> Values {
         resource: authorization.resource.as_deref(),
         scopes: Json(&authorization.scopes),
     }
+}
+
+fn random_ulid_string() -> String {
+    const ALPHABET: [char; 32] = [
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f', 'g',
+        'h', 'j', 'k', 'm', 'n', 'p', 'q', 'r', 's', 't', 'v', 'w', 'x', 'y', 'z',
+    ];
+    let mut value = rand::random::<u128>();
+    let mut chars = ['0'; 26];
+    for slot in chars.iter_mut().rev() {
+        *slot = ALPHABET[usize::try_from(value & 0x1f).unwrap_or(0)];
+        value >>= 5;
+    }
+    chars.into_iter().collect()
 }

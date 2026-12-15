@@ -346,7 +346,7 @@ impl<U: Authenticatable> McpTokens<U> {
 impl<U: Authenticatable> RequestGuard for McpTokens<U> {
     type User = U;
 
-    async fn user(&self, request: &Request) -> laravel::Result<Option<U>> {
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<U>> {
         let config = laravel::config();
         if !origin_allowed(request, &config.app.url, &[]) {
             return Ok(None);
