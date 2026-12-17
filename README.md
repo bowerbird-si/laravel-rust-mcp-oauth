@@ -16,7 +16,7 @@ Both MCP guards can also accept [application-managed personal access tokens](doc
 
 ```toml
 [dependencies]
-laravel-rust-mcp-oauth = "0.3"
+laravel-rust-mcp-oauth = "0.4"
 ```
 
 ```rust
@@ -98,7 +98,7 @@ See the [guide](docs/index.md): [getting started](docs/getting-started.md), [pro
 <!-- kit:compatibility -->
 | Crate | Framework | Lowest supported | Latest tested | MSRV |
 | --- | --- | --- | --- | --- |
-| `laravel-rust-mcp-oauth` | `laravel-rust` 0.3 | 0.3.0 | 0.3.0 | 1.99 |
+| `laravel-rust-mcp-oauth` | `laravel-rust` 0.4 | 0.4.0 | 0.4.0 | 1.99 |
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
@@ -106,6 +106,9 @@ See the [guide](docs/index.md): [getting started](docs/getting-started.md), [pro
 <!-- /kit:counts -->
 
 <!-- kit:related -->
+## Related packages
+
+- [`laravel-go-mcp-oauth`](https://github.com/bowerbird-si/laravel-go-mcp-oauth): the Go version of this package.
 <!-- /kit:related -->
 
 ## Contributing
