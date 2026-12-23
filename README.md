@@ -1,7 +1,7 @@
 # laravel-rust-mcp-oauth
 
 <!-- kit:badges -->
-[![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/laravel-rust-mcp-oauth/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/laravel-rust-mcp-oauth/actions/workflows/ci.yml) [![status: alpha](https://img.shields.io/badge/status-alpha-orange?style=flat)](#status-and-licence) [![crates.io](https://img.shields.io/crates/v/laravel-rust-mcp-oauth?style=flat&logo=rust&label=crates.io)](https://crates.io/crates/laravel-rust-mcp-oauth) [![docs.rs](https://img.shields.io/docsrs/laravel-rust-mcp-oauth?style=flat&logo=docsdotrs&label=docs.rs)](https://docs.rs/laravel-rust-mcp-oauth) [![MSRV 1.99](https://img.shields.io/badge/MSRV-1.99-blue?style=flat&logo=rust)](#compatibility) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue?style=flat)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/laravel-rust-mcp-oauth/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/laravel-rust-mcp-oauth/actions/workflows/ci.yml) [![status: alpha](https://img.shields.io/badge/status-alpha-orange?style=flat)](#status-and-licence) [![crates.io](https://img.shields.io/crates/v/laravel-rust-mcp-oauth?style=flat&logo=rust&label=crates.io)](https://crates.io/crates/laravel-rust-mcp-oauth) [![docs.rs](https://img.shields.io/docsrs/laravel-rust-mcp-oauth?style=flat&logo=docsdotrs&label=docs.rs)](https://docs.rs/laravel-rust-mcp-oauth) [![MSRV 1.99](https://img.shields.io/badge/MSRV-1.99-blue?style=flat&logo=rust)](#compatibility) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue?style=flat)](LICENSE) [![Discord](https://img.shields.io/badge/community-Discord-5865F2?style=flat&logo=discord)](https://bowerbird.si/community)
 <!-- /kit:badges -->
 
 OAuth 2.1 sign-in for MCP servers in [Laravel for Rust](https://github.com/laravel/rust-framework), so people can connect your app to Claude, ChatGPT, Cursor, VS Code and other AI assistants with their normal account and one click, instead of pasting an API key.
@@ -16,7 +16,7 @@ Both MCP guards can also accept [application-managed personal access tokens](doc
 
 ```toml
 [dependencies]
-laravel-rust-mcp-oauth = "0.4"
+laravel-rust-mcp-oauth = "0.5"
 ```
 
 ```rust
@@ -98,7 +98,7 @@ See the [guide](docs/index.md): [getting started](docs/getting-started.md), [pro
 <!-- kit:compatibility -->
 | Crate | Framework | Lowest supported | Latest tested | MSRV |
 | --- | --- | --- | --- | --- |
-| `laravel-rust-mcp-oauth` | `laravel-rust` 0.4 | 0.4.0 | 0.4.0 | 1.99 |
+| `laravel-rust-mcp-oauth` | `laravel-rust` 0.5 | 0.5.0 | 0.5.0 | 1.99 |
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
